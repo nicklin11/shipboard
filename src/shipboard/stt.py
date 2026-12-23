@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -136,7 +137,7 @@ def _idle_heartbeat(interval: float = IDLE_TOUCH_INTERVAL):
         thread.join(timeout=1.0)
 
 
-def _transcribe_payload(wav_path: Path, *, verbose: bool = False) -> tuple[object, str]:
+def _transcribe_payload(wav_path: Path, *, verbose: bool = False, language: str | None = None) -> tuple[object, str]:
     """POST the wav to whisper.cpp; return (decoded JSON, raw payload text).
 
     Single HTTP path for `transcribe` and `transcribe_segments`.
@@ -151,7 +152,7 @@ def _transcribe_payload(wav_path: Path, *, verbose: bool = False) -> tuple[objec
     Times in that array are therefore SECONDS as floats, not milliseconds.
     """
     _ensure_server()
-    fields = {"language": WHISPER_LANGUAGE}
+    fields = {"language": language or WHISPER_LANGUAGE}
     if PROMPT:
         fields["prompt"] = PROMPT
     if verbose:
@@ -184,9 +185,9 @@ def _transcribe_payload(wav_path: Path, *, verbose: bool = False) -> tuple[objec
         raise RuntimeError(f"whisper.cpp returned non-JSON: {payload[:300]}") from exc
 
 
-def transcribe(wav_path: Path) -> str:
+def transcribe(wav_path: Path, *, language: str | None = None) -> str:
     """Plain transcript, no timings. Request is unchanged from before."""
-    result, payload = _transcribe_payload(wav_path)
+    result, payload = _transcribe_payload(wav_path, language=language)
     text = result.get("text") if isinstance(result, dict) else result
     if not isinstance(text, str):
         raise RuntimeError(f"whisper.cpp: no text in response: {payload[:300]}")
@@ -241,15 +242,31 @@ def segments_to_timestamped_text(segments: list[dict], *, normalize: bool = True
     return "\n".join(lines)
 
 
-def _transcribe_copy(wav: Path) -> tuple[str, str]:
+# Whisper sometimes inserts these specific Russian subtitle credits in quiet
+# passages. Match the role AND name, never generic words or arbitrary names.
+_CREDIT = re.compile(
+    r"(?<!\w)(?:субтитры\s+сделал\s+dimatorzok"
+    r"|редактор\s+субтитров\s*[:–—-]?\s*а\.?\s*с[её]мкин"
+    r"|корректор\s*[:–—-]?\s*а\.?\s*егорова)(?!\w)[.,;:!?…]*",
+    re.IGNORECASE,
+)
+
+
+def _strip_credits(text: str) -> str:
+    if not _CREDIT.search(text):
+        return text
+    return " ".join(_CREDIT.sub(" ", text).split())
+
+
+def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, str]:
     """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
     what may be shown/logged: a text prefix only if show_transcript is on.
     Raises RuntimeError with a user-facing message on any failure."""
     try:
-        text = transcribe(wav)
+        text = transcribe(wav, language=language) if language else transcribe(wav)
     except Exception as exc:
         raise RuntimeError(f"STT error: {exc}") from exc
-    text = normalize_text(text)
+    text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")
     try:
