@@ -202,7 +202,10 @@ Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
 clipboard (+Enter per `scroll_send_enter`).
 
-**Playback hotkeys** use the same local model as `shipboard live`. Add
+**Playback hotkeys** use the streaming model for `live` and `live_paste`.
+Set `toggle = "playback"` to record the output until the second press and
+copy the result from the configured Whisper server after stopping. This
+mode sends the WAV to `whisper_url` and uses `live_language`. Add
 `live_language` above the first `[[key_bind]]` table and append the new
 binding alongside any microphone bindings. The language defaults to `auto`.
 

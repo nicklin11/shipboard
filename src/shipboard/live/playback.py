@@ -25,15 +25,25 @@ def sinks() -> tuple[dict[str, int], str | None]:
     return outputs, default
 
 
-def start_recorder(serial: int):
+def record_wav(path):
+    outputs, default = sinks()
+    if default not in outputs:
+        raise RuntimeError("No default PipeWire playback output")
+    return start_recorder(outputs[default], path)
+
+
+def start_recorder(serial: int, path=None):
     # Serial numbers don't get recycled like node IDs. Forbid rerouting if
     # headphones disappear between discovery and connection or during capture.
     command = [
-        "pw-record", "--raw", "--format=f32", f"--rate={RATE}", "--channels=1",
+        "pw-record", f"--rate={RATE}", "--channels=1",
         "--latency=40ms", f"--target={serial}",
         ("--properties={ stream.capture.sink=true node.dont-fallback=true "
-         "node.dont-reconnect=true node.dont-move=true }"), "-",
+         "node.dont-reconnect=true node.dont-move=true }"),
     ]
+    if path is not None:
+        return subprocess.Popen([*command, "--format=s16", str(path)], start_new_session=True)
+    command.extend(["--raw", "--format=f32", "-"])
     return subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True)
 
 

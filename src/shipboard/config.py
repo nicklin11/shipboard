@@ -155,7 +155,7 @@ STOP_GUARD = _cfg("stop_guard", "SHIPBOARD_STOP_GUARD", 0.6, float)
 # (no legacy key vars — configure via [[key_bind]] only)
 
 # --- key -> behaviour bindings ---
-_ALLOWED_ACTIONS = {"", "record", "record_send", "paste", "live", "live_paste"}
+_ALLOWED_ACTIONS = {"", "record", "record_send", "paste", "live", "live_paste", "playback"}
 _HOLD_THRESHOLD_DEFAULT = 0.25
 
 def _normalize_action(v) -> str:
@@ -188,7 +188,7 @@ def _parse_key_bindings(cfg: dict) -> list:
                     return ""
                 if s in _ALLOWED_ACTIONS:
                     return s
-                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste/live/live_paste)")
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste/live/live_paste/playback)")
             tap = _strict_action(entry.get("tap", ""))
             hold = _strict_action(entry.get("hold", ""))
             toggle = _strict_action(entry.get("toggle", ""))
@@ -357,7 +357,7 @@ _SETUP_SECTIONS = [
         ("whisper_language", "Language",
          "Whisper decode language", str, "auto / ru / en / ..."),
         ("live_language", "Playback language",
-         "Streaming recognition language for live hotkeys", str, "auto / ru / en / ..."),
+         "Recognition language for playback hotkeys", str, "auto / ru / en / ..."),
         ("prompt", "Prompt",
          "Optional initial hint sent with every request (domain vocabulary)",
          str, "text"),

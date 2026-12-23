@@ -81,6 +81,52 @@ class HotkeyTests(unittest.TestCase):
         with self.lock.open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_whisper_toggle_only_transcribes_on_stop(self):
+        self.d._binding_for(SHIFT)["toggle"] = "playback"
+
+        def record(path):
+            path.write_bytes(b"sample")
+            return object()
+
+        with (patch.object(daemon, "record_wav", side_effect=record),
+              patch.object(daemon, "stop_recording"),
+              patch.object(daemon, "_write_state"),
+              patch.object(daemon, "LIVE_LANGUAGE", "ru"),
+              patch.object(daemon, "MIN_RECORDING", 0),
+              patch.object(daemon, "_transcribe_copy", return_value=("ok", "2 chars")) as copy):
+            self.d._on_key_press(SHIFT)
+            self.d._on_key_release(SHIFT)
+            self.assertTrue(self.d.recording)
+            copy.assert_not_called()
+            self.d._on_key_press(SHIFT)
+            self.d._on_key_release(SHIFT)
+            self.assertFalse(self.d.recording)
+            copy.assert_called_once()
+            self.assertEqual(copy.call_args.kwargs, {"language": "ru"})
+            self.mic.assert_not_called()
+            self.send.assert_not_called()
+
+    def test_switch_during_whisper_discards_only_stale_presses(self):
+        self.d._playback_ready_at = 123.0
+        event = unittest.mock.Mock(code=SHIFT)
+        event.timestamp.return_value = 122.8
+        self.assertTrue(self.d._playback_busy(event))
+        event.code = ALT
+        self.assertFalse(self.d._playback_busy(event))
+        event.code = SHIFT
+        event.timestamp.return_value = 123.1
+        self.assertFalse(self.d._playback_busy(event))
+
+    def test_switch_during_live_flush(self):
+        session = unittest.mock.Mock()
+        self.d._live = session
+        self.d.recording = True
+        event = unittest.mock.Mock(code=SHIFT)
+        self.assertTrue(self.d._playback_busy(event))
+        session.is_alive.return_value = False
+        self.assertFalse(self.d._playback_busy(event))
+        self.assertFalse(self.d.recording)
+
     def test_tap_toggles_playback_and_blocks_mic(self):
         self.start()
         self.copy.assert_called_once_with("черно")

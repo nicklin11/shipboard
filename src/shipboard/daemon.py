@@ -21,8 +21,9 @@ from .audio import start_recording, stop_recording
 from .failed import save_failed
 from .locks import open_lock
 from .live.hotkey import LiveSession
+from .live.playback import record_wav
 from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
-                     KEY_BINDINGS, KEY_DEBOUNCE, LOCK_PATH, STOP_GUARD, MAX_HOLD, MIN_RECORDING,
+                     KEY_BINDINGS, KEY_DEBOUNCE, LIVE_LANGUAGE, LOCK_PATH, STOP_GUARD, MAX_HOLD, MIN_RECORDING,
                      RATE, RECORD_TARGET, SEND_ENTER, TAP_START_GRACE,
                      TAP_STOP_SILENCE, WAKEWORD_ENABLED,
                      _HOLD_THRESHOLD_DEFAULT)
@@ -66,6 +67,17 @@ def _watch_devices(exclude: frozenset[str] | set[str] = frozenset()):
             except Exception:
                 pass
     return devices
+
+
+def _still_pressed(devices, code: int) -> bool:
+    """Check kernel state before firing a hold. Key-up may still be queued."""
+    for dev in devices:
+        try:
+            if code in dev.active_keys():
+                return True
+        except (OSError, ValueError):
+            continue  # unplugged while waiting for the threshold
+    return False
 
 
 def _input_access_issue() -> str:
@@ -215,6 +227,7 @@ class _Daemon:
         self.recording = False
         self.rec_proc: subprocess.Popen | None = None
         self._live: LiveSession | None = None
+        self._playback_ready_at = 0.0
         self.rec_t0 = 0.0
         self.autosend = False
         self.grace_deadline: float | None = None
@@ -248,7 +261,7 @@ class _Daemon:
     def _binding_for(self, code: int) -> dict | None:
         return self._code_to_bind.get(code)
 
-    def _start_record(self, key: str | None = None, mode: str | None = None, notify_label: str | None = None) -> None:
+    def _start_record(self, key: str | None = None, mode: str | None = None, notify_label: str | None = None, *, playback: bool = False) -> None:
         if self.recording:
             return
         self.autosend = False
@@ -270,7 +283,8 @@ class _Daemon:
                 return
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
-            self.rec_proc = start_recording(wav)
+            self.rec_proc = record_wav(wav) if playback else start_recording(wav)
+            self._playback_wav = playback
         except Exception as exc:
             _log(f"record start failed: {exc}")
             if lock_fh is not None:
@@ -341,6 +355,7 @@ class _Daemon:
             duration = time.monotonic() - self.rec_t0
             autosend = self.autosend
             self.autosend = False
+            playback = getattr(self, "_playback_wav", False)
             was_key = self._rec_key
             was_mode = self._rec_mode
             self._rec_key = None
@@ -382,7 +397,10 @@ class _Daemon:
             _notify("shipboard", f"Processing speech... ({trig})")
             _write_state(state="processing")
             try:
-                text, preview = _transcribe_copy(wav)
+                if playback:
+                    text, preview = _transcribe_copy(wav, language=LIVE_LANGUAGE)
+                else:
+                    text, preview = _transcribe_copy(wav)
                 _log(f"stt ok ({len(text)} chars) result: {preview!r}")
             except RuntimeError as exc:
                 _log(f"stt error: {exc}")
@@ -426,6 +444,25 @@ class _Daemon:
                 except OSError:
                     pass
 
+            if playback:
+                # evdev timestamps use CLOCK_REALTIME by default. A press queued
+                # during synchronous inference must not start a later recording.
+                self._playback_ready_at = time.time()
+
+    def _playback_busy(self, event) -> bool:
+        bind = self._binding_for(event.code)
+        if not bind or not any(bind.get(k) in ("playback", "live", "live_paste")
+                               for k in ("tap", "toggle", "hold")):
+            return False
+        self._reap_live()
+        if self._live is not None and self._live.stopping.is_set():
+            _notify("shipboard", "Finishing live transcription. Press again after it stops.")
+            return True
+        if self._playback_ready_at and event.timestamp() < self._playback_ready_at:
+            _notify("shipboard", "Pressed during Whisper processing. Press again to start.")
+            return True
+        return False
+
     def shutdown(self) -> None:
         """Stop an in-flight recording and drop its lock/tmp dir (SIGTERM/exit path).
 
@@ -459,6 +496,10 @@ class _Daemon:
 
     def _do_action(self, action: str, key: str, mode: str) -> None:
         if not action:
+            return
+        if action == "playback":
+            # Never start the microphone silence watcher for an output monitor.
+            self._start_record(key, mode, "Playback → Whisper", playback=True)
             return
         if action in ("live", "live_paste"):
             self._start_live(key, mode, paste=action == "live_paste")
@@ -716,6 +757,9 @@ class _Daemon:
                     hold = bind.get("hold", "") or ""
                     if not hold:
                         continue
+                    if not _still_pressed(devices, code):
+                        # Leave the pending decision for the queued release.
+                        continue
                     # fire hold
                     self._hold_fired.add(code)
                     key = bind["key"]
@@ -760,12 +804,18 @@ class _Daemon:
                             continue
                         try:
                             if event.value == 1:
-                                if self._debounced(code, time.monotonic()):
+                                # Duplicate down must not swallow the real release.
+                                if code in self._key_down:
+                                    continue
+                                if self._playback_busy(event):
+                                    self._ignored_down.add(code)
+                                    continue
+                                if self._debounced(code, event.timestamp()):
                                     continue
                                 self._key_down.setdefault(code, now)
                                 self._on_key_press(code)
                             elif event.value == 0:
-                                if not self._note_release(code, time.monotonic()):
+                                if not self._note_release(code, event.timestamp()):
                                     continue
                                 self._on_key_release(code)
                         except Exception as exc:  # one bad event must not kill the daemon
