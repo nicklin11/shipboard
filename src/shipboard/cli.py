@@ -277,6 +277,9 @@ def main() -> int:
         return _stop_daemon()
     if sys.argv[1:2] == ["restart"]:
         return _restart_main()
+    if sys.argv[1:2] == ["live"]:
+        from .live import live_main
+        return live_main(sys.argv[2:])
     if sys.argv[1:2] == ["process"]:
         return _process_main(sys.argv[2:])
     if sys.argv[1:2] == ["retry"]:
@@ -289,6 +292,7 @@ def main() -> int:
             "shipboard: voice daemon (Pause/Scroll Lock) + helpers.\n"
             "CLI subcommands: daemon/start (run detached), stop (SIGTERM), "
             "restart (systemd or respawn), status (state), "
+            "live (stream playback to the clipboard), "
             "process PATH (transcribe a recorded file to stdout), "
             "retry (re-transcribe the last recording kept after an STT failure), "
             "backend up|status (whisper-local container + proxy unit), "
