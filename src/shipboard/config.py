@@ -38,6 +38,7 @@ record_channels = 1    # channels for pw-record and the wake listener
 # tap  = short press (< hold_threshold), hold = long press (>= hold_threshold),
 # toggle = press to start/stop (overrides tap when set). Combine hold+tap or hold+toggle on the same key — idempotent.
 # actions: "" (off), "record" (record->copy), "record_send" (record->copy->paste+Enter), "paste" (paste clipboard)
+# Playback: "live" (clipboard), "live_paste" (focused window, no Enter)
 # Any key 1-3 bindings, everything optional, no overlapping keys. Example — rightalt tap=copy, hold=send:
 # [[key_bind]]
 # key = "rightalt"
@@ -137,6 +138,7 @@ WHISPER_CONTAINER = _cfg("whisper_container", "WHISPER_CONTAINER",
                          "whisper-local")
 WHISPER_LANGUAGE = _cfg("whisper_language", "SHIPBOARD_WHISPER_LANGUAGE",
                         "auto")
+LIVE_LANGUAGE = _cfg("live_language", "SHIPBOARD_LIVE_LANGUAGE", "auto")
 IDLE_MARKER = Path(_cfg("idle_marker", "WHISPER_IDLE_MARKER",
                         "/tmp/whisper-local-last-use"))
 MAX_HOLD = _cfg("max_hold", "SHIPBOARD_MAX_HOLD", 60.0, float)
@@ -153,7 +155,7 @@ STOP_GUARD = _cfg("stop_guard", "SHIPBOARD_STOP_GUARD", 0.6, float)
 # (no legacy key vars — configure via [[key_bind]] only)
 
 # --- key -> behaviour bindings ---
-_ALLOWED_ACTIONS = {"", "record", "record_send", "paste"}
+_ALLOWED_ACTIONS = {"", "record", "record_send", "paste", "live", "live_paste"}
 _HOLD_THRESHOLD_DEFAULT = 0.25
 
 def _normalize_action(v) -> str:
@@ -186,7 +188,7 @@ def _parse_key_bindings(cfg: dict) -> list:
                     return ""
                 if s in _ALLOWED_ACTIONS:
                     return s
-                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste)")
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste/live/live_paste)")
             tap = _strict_action(entry.get("tap", ""))
             hold = _strict_action(entry.get("hold", ""))
             toggle = _strict_action(entry.get("toggle", ""))
@@ -354,6 +356,8 @@ _SETUP_SECTIONS = [
          "Docker container to wake before recording", str, "container name"),
         ("whisper_language", "Language",
          "Whisper decode language", str, "auto / ru / en / ..."),
+        ("live_language", "Playback language",
+         "Streaming recognition language for live hotkeys", str, "auto / ru / en / ..."),
         ("prompt", "Prompt",
          "Optional initial hint sent with every request (domain vocabulary)",
          str, "text"),
@@ -464,6 +468,7 @@ def _field_defaults() -> dict:
         "whisper_health_url": "http://127.0.0.1:10301/health",
         "whisper_container": "whisper-local",
         "whisper_language": "auto",
+        "live_language": "auto",
         "record_target": "default",
         "record_rate": 16000,
         "record_channels": 1,

@@ -26,7 +26,7 @@ Everything runs locally — no cloud, no audio leaves your machine.
 
 ## Privacy
 
-Transcripts go only to the clipboard. By default notifications, the journal log and `state.json` show a character count, not the text; set `show_transcript = true` (setup → STT / whisper) to get a 100-character preview there.
+The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. By default notifications, the journal log and `state.json` show a character count, not the text; set `show_transcript = true` (setup → STT / whisper) to get a 100-character preview there.
 
 ## How the pieces fit
 
@@ -73,6 +73,61 @@ Working from a checkout instead? `pip install -e .` and the same commands apply.
 shipboard backend status        # container / model / proxy / URL, one exit code
 shipboard backend status --json # same, for scripts (glimpse doctor and friends)
 ```
+
+## Live playback transcription
+
+Run `shipboard live` to transcribe what is playing through the current PipeWire
+output. Words appear as you listen. The clipboard holds the session so far,
+including the current phrase, which can still change. Press **Ctrl+C** to
+finish the last phrase and leave the full transcript ready to paste.
+
+Install the live extra from a checkout. It runs on CPU and needs PipeWire
+(`pw-dump` and `pw-record`) and Shipboard's usual clipboard tool. You can skip
+Docker, daemon setup and the key relay for this command.
+
+```bash
+pipx install '.[live]'           # new installation
+# For an existing pipx installation, use this instead
+# pipx runpip shipboard install '.[live]'
+shipboard live                   # detect the language automatically
+shipboard live --language ru     # or specify a language, e.g. en or ru
+shipboard live --list-sinks      # * marks the current default output
+shipboard live --sink NAME       # use an output from the list
+shipboard live --no-copy > notes.txt
+shipboard live --paste           # follow the focused window
+herdr pane list                  # find the destination pane ID
+shipboard live --herdr w1:p2     # replace w1:p2 with that ID
+```
+
+The first run downloads the [multilingual Nemotron 3.5 streaming model](https://k2-fsa.github.io/sherpa/onnx/nemo/nemotron-streaming.html)
+(475 MB) and verifies its checksum. Use `shipboard live --download` to cache it
+ahead of time in `$XDG_DATA_HOME/shipboard/models` (normally under
+`~/.local/share`). Audio stays in memory and recognition runs locally.
+
+Only playback outputs are selectable. The command ignores the microphone
+and `record_target`. It stays on the selected output and stops if that device
+disappears. Restart it to follow a change of speakers or headphones.
+
+Choose one destination. Both input modes append each completed phrase once,
+with a trailing space and **without Enter**, even if dictation normally submits.
+You see partial words in the terminal while the recognizer waits for a pause.
+Ctrl+C flushes the last phrase. Redirected stdout contains only completed
+phrases, one per line.
+
+- **Default** keeps the growing transcript on the clipboard.
+- **`--paste`** puts each new phrase on the clipboard and sends Shipboard's
+  configured paste shortcut to whichever window has focus at that moment.
+  Keep the destination focused, including during shutdown. For an editor that
+  expects Ctrl+V, use `SHIPBOARD_PASTE_COMBO=ctrl+v shipboard live --paste`.
+- **`--herdr PANE_ID`** uses `herdr pane send-text` directly. Run it from a
+  different pane in the same Herdr session as your target. You can switch
+  windows without changing the destination. If delivery fails, Shipboard
+  stops without retrying or switching to the active window.
+- **`--no-copy`** prints only.
+
+The default and `--paste` reserve Shipboard's recording lock to avoid clipboard
+conflicts. With `--herdr` and `--no-copy`, dictation and the clipboard remain
+available.
 
 ## STT: the whisper container
 
@@ -138,7 +193,7 @@ hold_threshold = 0.25    # seconds
 | Field | Meaning |
 |---|---|
 | `key` | evdev key name: `pause`, `scrolllock`, `f13`, `rightalt`, … (`""` disables the binding) |
-| `tap` | action on a short press: `record` / `record_send` / `paste` |
+| `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` |
 | `hold` | action when held past `hold_threshold` |
 | `toggle` | action toggled by presses (overrides `tap` when set) |
 | `hold_threshold` | tap vs hold boundary, seconds |
@@ -146,6 +201,27 @@ hold_threshold = 0.25    # seconds
 Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
 clipboard (+Enter per `scroll_send_enter`).
+
+**Playback hotkeys** use the same local model as `shipboard live`. Add
+`live_language` above the first `[[key_bind]]` table and append the new
+binding alongside any microphone bindings. The language defaults to `auto`.
+
+```toml
+live_language = "ru"
+
+[[key_bind]]
+key = "rightshift"
+toggle = "live"
+hold = "live_paste"
+hold_threshold = 0.25
+```
+
+Tap once to stream playback to the clipboard and again to stop. Hold to
+paste completed phrases into the focused window without Enter. Release to
+finish the last phrase. Both modes keep listening through pauses until
+stopped or `max_hold` expires. They never start the microphone silence watcher.
+The relay must forward both keys (e.g. `--keys rightalt,rightshift`).
+Modifier keys also trigger when used in shortcuts or while typing.
 
 **Tap = one-press dictation.** A tap — and likewise a quick press on a bind
 with `toggle` set (toggle overrides `tap`, so that press *is* the toggle) —
@@ -196,6 +272,7 @@ sherpa-onnx + numpy); models go to `~/.local/share/shipboard/models/`.
 | `shipboard setup` | numbered CLI dialog (sections: STT, Recording, Send, Keys, Wake words, Platform) |
 | `shipboard tui` (alias `setup-tui`) | full-screen curses setup: `↑/↓` navigate · `Enter` edit · `s` save · `t` test STT · `p` compositor bind snippets · `r` restart daemon · `q` quit |
 | `shipboard config` | interactive TOML editor |
+| `shipboard live` | stream playback to the terminal and clipboard until Ctrl+C |
 | `shipboard process PATH` | transcribe an already-recorded file to stdout (`--copy` to clipboard) |
 | `shipboard retry` (`--list`) | re-transcribe the newest recording kept after an STT failure (`~/.local/state/shipboard/failed/`, newest 10 kept) and copy it |
 | `shipboard --seconds N` | one-shot: record N seconds, transcribe |

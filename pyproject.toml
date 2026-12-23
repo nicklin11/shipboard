@@ -13,6 +13,9 @@ dependencies = [
     "evdev; platform_system == 'Linux'",
 ]
 
+[project.optional-dependencies]
+live = ["sherpa-onnx>=2.0.4", "numpy>=1.24"]
+
 [project.scripts]
 shipboard = "shipboard.cli:main"
 
@@ -27,6 +30,7 @@ where = ["src"]
 # checkout. Must list every subdirectory explicitly.
 [tool.setuptools.package-data]
 shipboard = [
+    "ort-nospin.config",
     "assets/docker-compose.yml",
     "assets/scripts/*",
     "assets/systemd/*",

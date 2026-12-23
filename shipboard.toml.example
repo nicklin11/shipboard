@@ -8,6 +8,7 @@ whisper_url = "http://127.0.0.1:10301/inference"
 whisper_health_url = "http://127.0.0.1:10301/health"
 whisper_container = "whisper-local"
 whisper_language = "auto"   # whisper language: auto / ru / en / ...
+live_language = "auto"      # playback hotkeys: auto / ru / en / ...
 
 # Recording
 max_hold = 60          # seconds; force-finish a stuck recording

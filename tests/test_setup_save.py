@@ -256,7 +256,10 @@ out, parsed = _drive(["1", "n", "f13", "1", "", "4", "0.3",
 check("added f13" in out, "bind add path did not run")
 check("updated f13" in out, "bind edit path did not run")
 check("removed f13" in out, "bind remove path did not run")
-check("choose 1-4" in out, "action picker not rendered")
+check("choose 1-6" in out, "action picker not rendered")
+_, live_config = _drive(["1", "n", "rightshift", "", "6", "5", "0.25", "q", "s", "q"])
+check(live_config["key_bind"] == [{"key": "rightshift", "hold": "live_paste", "toggle": "live"}],
+      "live playback binding must survive setup")
 check("hold threshold" in out, "threshold prompt not rendered")
 check("key_bind" not in parsed, "removed bind must not be saved")
 

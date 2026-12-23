@@ -174,7 +174,8 @@ def _capture_key_cli() -> str | None:
 
 
 _ACTIONS_CLI = (("record", "copy only"), ("record_send", "copy+paste+Enter"),
-                ("paste", "paste clipboard"), ("", "off"))
+                ("paste", "paste clipboard"), ("", "off"),
+                ("live", "playback to clipboard"), ("live_paste", "playback to focused window"))
 
 
 def _pick_action_cli(prompt: str, default: str = "") -> str:
@@ -182,7 +183,7 @@ def _pick_action_cli(prompt: str, default: str = "") -> str:
     for i, (v, lbl) in enumerate(_ACTIONS_CLI, start=1):
         cur = " ←" if v == default else ""
         print(f"   {i}) {v or 'off':14} {lbl}{cur}")
-    raw = input("  choose 1-4 [Enter keeps]: ").strip()
+    raw = input(f"  choose 1-{len(_ACTIONS_CLI)} [Enter keeps]: ").strip()
     if not raw:
         return default
     try:
@@ -193,7 +194,7 @@ def _pick_action_cli(prompt: str, default: str = "") -> str:
         low = raw.lower()
         if low in ("off", "-", ""):
             return ""
-        if low in ("record", "record_send", "paste"):
+        if low in dict(_ACTIONS_CLI):
             return low
     return default
 
@@ -583,21 +584,18 @@ def _tui_main() -> int:
                 return current
 
     def _choose_action(stdscr_, prompt, current=""):
-        """Action picker for bind editor rows (record / record_send / paste / off)."""
-        items = [("record", "copy only"), ("record_send", "copy+paste+Enter"),
-                 ("paste", "paste clipboard"), ("", "off")]
-        return _popup_choice(stdscr_, prompt, items, current)
+        return _popup_choice(stdscr_, prompt, list(_ACTIONS_CLI), current)
 
     def _edit_bind_page(stdscr, bind, binds) -> None:
         """Per-bind editor: one option per line. Key = press-to-capture,
         tap/hold/toggle = action pickers, hold_delay = seconds prompt."""
         rows = [
             ("Key", "key", "press key to re-bind"),
-            ("Tap (short)", "tap", "record / record_send / paste / off"),
-            ("Hold (long)", "hold", "record / record_send / paste / off"),
+            ("Tap (short)", "tap", "record / record_send / paste / live / live_paste / off"),
+            ("Hold (long)", "hold", "record / record_send / paste / live / live_paste / off"),
             ("Hold delay (s)", "hold_threshold", "seconds 0–5"),
             ("Toggle (start/stop)", "toggle",
-             "record / record_send / paste / off (overrides tap)"),
+             "record / record_send / paste / live / live_paste / off (overrides tap)"),
         ]
         sel = 0
         while True:

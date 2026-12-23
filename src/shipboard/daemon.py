@@ -20,6 +20,7 @@ from .actions import _notify, send_keys
 from .audio import start_recording, stop_recording
 from .failed import save_failed
 from .locks import open_lock
+from .live.hotkey import LiveSession
 from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
                      KEY_BINDINGS, KEY_DEBOUNCE, LOCK_PATH, STOP_GUARD, MAX_HOLD, MIN_RECORDING,
                      RATE, RECORD_TARGET, SEND_ENTER, TAP_START_GRACE,
@@ -213,6 +214,7 @@ class _Daemon:
     def __init__(self) -> None:
         self.recording = False
         self.rec_proc: subprocess.Popen | None = None
+        self._live: LiveSession | None = None
         self.rec_t0 = 0.0
         self.autosend = False
         self.grace_deadline: float | None = None
@@ -295,7 +297,36 @@ class _Daemon:
         mode_word = mode or "hold"
         _notify("shipboard", f"Recording... ({mode_word} {label})")
 
+    def _start_live(self, key: str, mode: str, paste: bool) -> None:
+        if self.recording:
+            return
+        try:
+            session = LiveSession(paste)
+            session.start()
+        except BlockingIOError:
+            _notify("shipboard", "Another recording is in progress")
+            return
+        except Exception as exc:
+            _notify("shipboard", f"Cannot start playback transcription: {exc}")
+            return
+        self._live = session
+        self.recording = True
+        self.wake_rec = False
+        self._rec_gen += 1
+        self.rec_t0 = time.monotonic()
+        self._rec_key, self._rec_mode = key, mode
+
+    def _reap_live(self) -> None:
+        # Keep the cycle occupied until the final words have been delivered.
+        if self._live is not None and not self._live.is_alive():
+            self._live = None
+            self._rec_key = self._rec_mode = None
+            self.recording = False
+
     def _finish_record(self, from_wake: bool = False) -> None:
+        if getattr(self, "_live", None) is not None:
+            self._live.stop()
+            return
         # Claim the cycle atomically: the key path, the silence watcher and
         # the max-hold check all call this; the first caller wins, the rest
         # return without re-stopping or double-transcribing.
@@ -401,6 +432,10 @@ class _Daemon:
         Without this the pw-record child outlives the daemon and keeps the
         microphone open. Safe to call when idle and more than once.
         """
+        if getattr(self, "_live", None) is not None:
+            self._live.stop(cancel=True)
+            self._live.join(timeout=2)
+            self._live = None
         with self._rec_claim:
             proc, self.rec_proc = self.rec_proc, None
             lock = getattr(self, "_cycle_lock", None)
@@ -424,6 +459,9 @@ class _Daemon:
 
     def _do_action(self, action: str, key: str, mode: str) -> None:
         if not action:
+            return
+        if action in ("live", "live_paste"):
+            self._start_live(key, mode, paste=action == "live_paste")
             return
         if action == "paste":
             try:
@@ -666,6 +704,7 @@ class _Daemon:
                     send_keys(enter=_enter)
                 except Exception as exc:
                     _notify("shipboard", f"Failed to send: {exc}")
+            self._reap_live()
             # hold threshold expiry
             for code, deadline in list(self._pending_hold.items()):
                 if code not in self._key_down:
