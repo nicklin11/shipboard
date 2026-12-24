@@ -284,6 +284,8 @@ def main() -> int:
         return _process_main(sys.argv[2:])
     if sys.argv[1:2] == ["retry"]:
         return _retry_main(sys.argv[2:])
+    if sys.argv[1:2] == ["unload"]:
+        return backend_main(["stop", *sys.argv[2:]])
     if sys.argv[1:2] == ["backend"]:
         return backend_main(sys.argv[2:])
 
@@ -295,7 +297,7 @@ def main() -> int:
             "live (stream playback to the clipboard), "
             "process PATH (transcribe a recorded file to stdout), "
             "retry (re-transcribe the last recording kept after an STT failure), "
-            "backend up|status (whisper-local container + proxy unit), "
+            "unload (stop local Whisper), backend up|stop|status (whisper-local container + proxy unit), "
             "config (TOML editor), --send (paste+Enter).\n"
             "Interactive: setup (full-screen TUI, default when a terminal; "
             "--cli forces the numbered dialog), tui/setup-tui (curses setup)."

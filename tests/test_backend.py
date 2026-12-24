@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO / "src"))
 from shipboard import backend as sbb  # noqa: E402
 
 failures: list[str] = []
+sbb.GUARD_CHECK = REPO / "nonexistent-test-guard"
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -257,7 +258,7 @@ def _status_case(fake_run, health_url="http://127.0.0.1:10301/health", reachable
     sbb._run = fake_run
     sbb.HEALTH_URL = health_url
     sbb.WHISPER_URL = health_url.replace("/health", "/inference")
-    sbb._http_ok = lambda *a, **k: reachable
+    sbb._listening = lambda *a, **k: reachable
     return _ns("status", ["--json"])
 
 
