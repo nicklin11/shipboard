@@ -7,13 +7,14 @@ with absolute installed paths before being written to ~/.config/systemd/user.
 
 Subcommands (`shipboard backend ...`):
   up      compose up + external volume + health wait + units + config write
+  stop    stop the local container, leaving on-demand wake enabled
   status  container / model / proxy unit / configured URL, one exit code
 """
 
 from __future__ import annotations
 
 import argparse
-import http.client
+import socket
 import importlib.resources
 import json
 import os
@@ -104,19 +105,17 @@ def _tailnet_ip() -> str | None:
     return first[0] if rc == 0 and first else None
 
 
-def _http_ok(url: str, timeout: float = 3.0) -> bool:
-    parts = urlsplit(url)
-    if not parts.hostname:
-        return False
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    conn = http.client.HTTPConnection(parts.hostname, port, timeout=timeout)
+def _listening(url: str, timeout: float = 3.0) -> bool:
+    """Connect without sending HTTP. Even GET /health can wake Whisper."""
     try:
-        conn.request("GET", parts.path or "/")
-        return 200 <= conn.getresponse().status < 300
-    except OSError:
+        parts = urlsplit(url)
+        if not parts.hostname:
+            return False
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        with socket.create_connection((parts.hostname, port), timeout=timeout):
+            return True
+    except (OSError, ValueError):
         return False
-    finally:
-        conn.close()
 
 
 def render_unit(name: str, values: dict[str, str]) -> str:
@@ -324,6 +323,26 @@ def _status_json(snapshot: dict) -> int:
     return 0 if snapshot["ready"] else 1
 
 
+GUARD_CHECK = Path("/usr/local/lib/whisper-guard/whisper-guard-yield.sh")
+
+
+def _guard_status(problems: list[str]) -> tuple[str, str, bool]:
+    """Observe the guard without Docker privileges or touching the wake marker."""
+    for unit in ("docker.service", "whisper-guard-start.path", "whisper-guard-yield.service"):
+        if _run(["systemctl", "--system", "is-active", unit], timeout=5)[0]:
+            problems.append(f"{unit} is not active")
+    rc, _, err = _run([str(GUARD_CHECK), "--check"], timeout=5)
+    if rc:
+        problems.append(err or "Whisper guard blocked startup")
+    rc, _, err = _run(["pgrep", "-x", "whisper-server"], timeout=5)
+    if rc == 1:
+        return "not loaded", "unknown", True
+    if rc:
+        problems.append(err or "cannot check for whisper-server")
+        return "unknown", "unknown", False
+    return "running", "unknown", False
+
+
 def _status(args: argparse.Namespace) -> int:
     problems: list[str] = []
     docker = _docker()
@@ -331,7 +350,11 @@ def _status(args: argparse.Namespace) -> int:
     exit_code = 0
     models: list[str] | None = None
     sleeping = False  # exited 0: the idle-stop timer did its job, not a fault
-    if not docker:
+    guarded = CONTAINER == "whisper-local" and GUARD_CHECK.is_file()
+    if guarded:
+        state, health, sleeping = _guard_status(problems)
+        exit_code = None
+    elif not docker:
         problems.append("docker not installed")
     else:
         rc, _out, err = _run([docker, "info", "--format", "{{.ServerVersion}}"], timeout=30)
@@ -369,7 +392,7 @@ def _status(args: argparse.Namespace) -> int:
             problems.append("container is stopped and no proxy will wake it")
 
     health_url = HEALTH_URL
-    reachable = _http_ok(health_url)
+    reachable = _listening(health_url)
     if not reachable:
         problems.append(f"{health_url} unreachable"
                         + ("" if proxy == "active" else " (proxy unit is not active)"))
@@ -379,7 +402,7 @@ def _status(args: argparse.Namespace) -> int:
         "container": {"name": CONTAINER, "state": state, "health": health,
                       "exit_code": exit_code, "sleeping": sleeping},
         "model": {"volume": VOLUME, "files": models,
-                  "present": bool(models)},
+                  "present": None if guarded else bool(models)},
         "proxy_unit": {"name": PROXY_UNIT, "state": proxy},
         "url": {"whisper_url": WHISPER_URL, "whisper_health_url": health_url,
                 "reachable": reachable},
@@ -388,14 +411,18 @@ def _status(args: argparse.Namespace) -> int:
     if args.json:
         return _status_json(snapshot)
 
-    if sleeping:
+    if guarded:
+        shown = f"{state} (guard process check)"
+    elif sleeping:
         shown = "stopped (idle — the proxy wakes it on the next request)"
     else:
         shown = state + (f" (health {health})" if health != "none" else "")
         if exit_code:
             shown += f" exit={exit_code}"
     print(f"container  {CONTAINER}: {shown}")
-    if models is None:
+    if guarded:
+        print(f"model      {VOLUME}: not inspected (guard managed)")
+    elif models is None:
         print(f"model      {VOLUME}: unknown (container not running — "
               "reported once it wakes)")
     else:
@@ -403,7 +430,7 @@ def _status(args: argparse.Namespace) -> int:
               + (f" — {', '.join(models)}" if models else ""))
     print(f"proxy      {PROXY_UNIT}: {proxy}")
     print(f"url        {WHISPER_URL}")
-    print(f"health     {health_url}: {'ok' if reachable else 'UNREACHABLE'}")
+    print(f"listener   {'reachable' if reachable else 'UNREACHABLE'} (HTTP health check skipped)")
     if problems:
         print("\nnot ready:")
         for problem in problems:
@@ -413,10 +440,30 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stop() -> int:
+    # The optional system guard can stop only the default container.
+    unit = "whisper-guard-unload.service"
+    if CONTAINER == "whisper-local" and Path("/etc/systemd/system", unit).is_file():
+        cmd = ["systemctl", "--system", "start", unit]
+    else:
+        docker = _docker()
+        if not docker:
+            print("shipboard: Docker is unavailable", file=sys.stderr)
+            return 1
+        cmd = [docker, "stop", "--timeout", "5", "--", CONTAINER]
+
+    rc, out, err = _run(cmd, timeout=65)
+    if rc:
+        print(f"shipboard: cannot stop {CONTAINER}: {err or out or rc}", file=sys.stderr)
+        return 1
+    print(f"shipboard: {CONTAINER} stopped")
+    return 0
+
+
 def backend_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="shipboard backend",
-        description="Bring up and inspect the local whisper-local backend.",
+        description="Start, stop or inspect the local whisper-local backend.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -432,10 +479,13 @@ def backend_main(argv: list[str]) -> int:
     up.add_argument("--no-units", action="store_true", help="skip systemd unit installation")
     up.add_argument("--no-config", action="store_true", help="do not write whisper_url to the config")
 
+    sub.add_parser("stop", help="stop local Whisper until the next wake request")
     status = sub.add_parser("status", help="container, model, proxy unit and configured URL")
     status.add_argument("--json", action="store_true", help="machine-readable output")
 
     args = parser.parse_args(argv)
     if args.action == "up":
         return _up(args)
+    if args.action == "stop":
+        return _stop()
     return _status(args)

@@ -70,9 +70,17 @@ idle-stop units, and writes `whisper_url` / `whisper_health_url` into
 Working from a checkout instead? `pip install -e .` and the same commands apply.
 
 ```bash
+shipboard backend stop          # release VRAM, keep daemon and wake proxy running
+shipboard unload                # alias for backend stop
 shipboard backend status        # container / model / proxy / URL, one exit code
 shipboard backend status --json # same, for scripts (glimpse doctor and friends)
 ```
+
+Stopping Whisper can interrupt an active transcription. The next request wakes
+it again on setups with on-demand wake enabled. Both commands require Docker
+access or the optional system unit `whisper-guard-unload.service` for
+`whisper-local`. Stopping an already stopped container succeeds.
+
 
 ## Live playback transcription
 
@@ -352,6 +360,13 @@ keyboard that has a bound key. Install the [key relay](contrib/key-relay/README.
 with the keys from your `[[key_bind]]` tables, then check
 `journalctl -u shipboard-key-relay` lists your keyboards. After changing keys in
 `shipboard.toml`, run `install.sh --keys ...` again with the new list.
+
+**Checking without waking Whisper.** `shipboard backend status` checks the
+proxy TCP listener without sending HTTP. In JSON, `url.reachable` means a
+TCP connection succeeded. On hosts with whisper-guard, status checks the
+guard units, startup condition and presence of a `whisper-server` process.
+It cannot confirm container exit codes, model files or HTTP health in this
+mode. A Strata block returns a nonzero status until the model server exits.
 
 **The container doesn't wake.** `shipboard backend status` says which link is
 broken (container down / model absent / proxy unit inactive / URL
