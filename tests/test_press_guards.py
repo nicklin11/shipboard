@@ -34,10 +34,10 @@ def make(bind):
     d.finished = 0
     d._binding_for = lambda code: bind
 
-    def start(key, mode):
+    def start(key, mode, **kwargs):
         d.recording, d.rec_t0, d._rec_key, d._rec_mode = True, time.monotonic(), key, mode
 
-    def finish(from_wake=False):
+    def finish(**kwargs):
         d.finished += 1
         d.recording = False
 

@@ -95,10 +95,9 @@ def test_start_failure_releases_everything():
         raise RuntimeError("no pw-record")
 
     d = _daemon(tmp, boom)
-    d.wake_rec = True
     before = set(Path(tempfile.gettempdir()).glob("shipboard-*"))
     d._start_record(key="x", mode="tap")  # must not raise
-    assert not d.recording and d.rec_proc is None and d._cycle_lock is None
+    assert not d.recording and d._session is None
     assert d.wake_rec is False
     assert set(Path(tempfile.gettempdir()).glob("shipboard-*")) == before
     # lock is free again: a second attempt can take it
@@ -114,8 +113,7 @@ def test_wake_rec_cleared_on_finish():
     d = _daemon(tmp, lambda _wav: proc)
     sbd._transcribe_copy = lambda wav: ("t", "t")
     sbd.MIN_RECORDING = 99  # finish early path: "too short"
-    d.wake_rec = True
-    d._start_record()
+    d._start_record(wake=True)
     assert d.recording
     d._finish_record()  # finished by a key/max-hold, not the wake loop
     assert d.wake_rec is False
@@ -127,7 +125,7 @@ def test_shutdown_reaps_recorder():
     proc = _Proc()
     d = _daemon(tmp, lambda _wav: proc)
     d._start_record(key="x", mode="hold")
-    tmp_dir = d._tmp_dir
+    tmp_dir = d._session.directory
     d.shutdown()
     assert proc.signals, "recorder was not stopped"
     assert not d.recording and not Path(tmp_dir).exists()

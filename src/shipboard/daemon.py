@@ -14,7 +14,10 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
+from uuid import uuid4
 
 from .actions import _notify, send_keys
 from .audio import start_recording, stop_recording
@@ -29,7 +32,7 @@ from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
                      _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
-from .stt import _transcribe_copy
+from .stt import ClipboardError, _transcribe_copy
 from .silence import SilenceTimer
 from .wake import _WAKE_SILENCE_RMS, _wake_listen
 
@@ -223,20 +226,37 @@ def _rms_s16(raw: bytes) -> float:
     return math.sqrt(sum(x * x for x in samples) / len(samples)) / 32768.0
 
 
+@dataclass(frozen=True)
+class _Recording:
+    trigger: str
+    mode: str
+    key: str | None
+    autosend: bool
+    started: float
+    proc: subprocess.Popen
+    directory: Path
+    lock: IO
+    id: str
+
+    def trace(self, event: str) -> None:
+        elapsed = time.monotonic() - self.started
+        _log(f"session={self.id} trigger={self.trigger} mode={self.mode} "
+             f"elapsed={elapsed:.3f} {event}")
+
+
 class _Daemon:
     def __init__(self) -> None:
         self.recording = False
-        self.rec_proc: subprocess.Popen | None = None
+        self._session: _Recording | None = None
+        self._closing = False
+        self._stop_event = threading.Event()
         self._live: LiveSession | None = None
         self._playback_ready_at = 0.0
         self.rec_t0 = 0.0
-        self.autosend = False
         self.grace_deadline: float | None = None
         self.pause_down = False
         self.wake_rec = False
-        self._cycle_lock = None
-        self._tmp_dir = None
-        self._inject_q: "queue.Queue[bool]" = queue.Queue()
+        self._inject_q: queue.Queue[tuple[bool, _Recording | None]] = queue.Queue()
         # _finish_record is reachable from the key path, the silence watcher
         # and the max-hold check — the claim lock makes sure only one of
         # them stops/transcribes a cycle (otherwise: double notifications).
@@ -262,11 +282,11 @@ class _Daemon:
     def _binding_for(self, code: int) -> dict | None:
         return self._code_to_bind.get(code)
 
-    def _start_record(self, key: str | None = None, mode: str | None = None, notify_label: str | None = None, *, playback: bool = False) -> None:
-        if self.recording:
-            return
-        self.autosend = False
-        self.grace_deadline = None
+    def _start_record(self, key: str | None = None, mode: str | None = None,
+                      notify_label: str | None = None, *, playback: bool = False,
+                      wake: bool = False, autosend: bool = False) -> bool:
+        if self.recording or self._closing:
+            return False
         # Acquire lock + tmp dir + recorder as one unit: on ANY failure
         # (foreign-owned lock file, forced-but-missing backend, no pw-record)
         # release what was taken and report, instead of leaking the flock/tmp
@@ -280,14 +300,12 @@ class _Daemon:
             except OSError:
                 lock_fh.close()
                 lock_fh = None
-                self.wake_rec = False
-                return
+                return False
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
-            self.rec_proc = record_wav(wav) if playback else start_recording(wav)
-            self._playback_wav = playback
+            proc = record_wav(wav) if playback else start_recording(wav)
         except Exception as exc:
-            _log(f"record start failed: {exc}")
+            _log(f"record start failed: {type(exc).__name__}")
             if lock_fh is not None:
                 try:
                     lock_fh.close()
@@ -295,24 +313,32 @@ class _Daemon:
                     pass
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-            self.rec_proc = None
-            self.wake_rec = False
             _notify("shipboard", f"Cannot start recording: {exc}")
-            return
-        self._cycle_lock = lock_fh
-        self.recording = True
-        self._rec_gen += 1
-        self.rec_t0 = time.monotonic()
-        self._tmp_dir = tmp_dir
-        self._rec_key = key
-        self._rec_mode = mode
-        trigger = "wake" if self.wake_rec else "playback" if playback else mode or "key"
-        _write_state(state="recording", trigger=trigger, started=self.rec_t0,
-                     generation=self._rec_gen)
-        _log(f"record start key={key!r} mode={mode} -> {wav}")
-        label = notify_label or (f"{_key_label(key)}" if key else "key")
-        mode_word = mode or "hold"
-        _notify("shipboard", f"Recording... ({mode_word} {label})")
+            return False
+
+        trigger = "wake" if wake else "playback" if playback else "key"
+        session = _Recording(trigger, mode or ("record_send" if autosend else "record"),
+                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex)
+        with self._rec_claim:
+            if not self._closing:
+                self._session = session
+                self._rec_gen += 1
+                self.rec_t0 = session.started
+                self._rec_key, self._rec_mode = key, mode
+                self.wake_rec = wake
+                self.recording = True
+                generation = self._rec_gen
+            else:
+                generation = None
+        if generation is None:
+            self._cancel(session)
+            return False
+        session.trace("start")
+        _write_state(state="recording", trigger=mode if trigger == "key" else trigger,
+                     started=session.started, generation=generation)
+        label = notify_label or (_key_label(key) if key else "wake word")
+        _notify("shipboard", f"Recording... ({session.mode} {label})")
+        return True
 
     def _start_live(self, key: str, mode: str, paste: bool) -> None:
         if self.recording:
@@ -340,51 +366,44 @@ class _Daemon:
             self._rec_key = self._rec_mode = None
             self.recording = False
 
-    def _finish_record(self, from_wake: bool = False, *, generation=None) -> None:
-        if generation is not None and generation != self._rec_gen:
-            return
-        if getattr(self, "_live", None) is not None:
-            self._live.stop()
-            return
-        # Claim the cycle atomically: the key path, the silence watcher and
-        # the max-hold check all call this; the first caller wins, the rest
-        # return without re-stopping or double-transcribing.
+    def _claim_record(self, generation=None) -> _Recording | None:
+        """Transfer all resources together. Only the winner may stop or clean up."""
         with self._rec_claim:
-            if not self.recording or self.rec_proc is None:
-                return
             if generation is not None and generation != self._rec_gen:
-                return
-            from_wake = from_wake or getattr(self, "wake_rec", False)
-            self.recording = False
-            self.wake_rec = False  # the next (key) recording is not wake-controlled
-            proc = self.rec_proc
-            cycle_lock = getattr(self, "_cycle_lock", None)
-            self._cycle_lock = None
-            duration = time.monotonic() - self.rec_t0
-            autosend = self.autosend
-            self.autosend = False
-            playback = getattr(self, "_playback_wav", False)
-            was_key = self._rec_key
-            was_mode = self._rec_mode
-            self._rec_key = None
-            self._rec_mode = None
-            tmp_dir = getattr(self, "_tmp_dir", None)
-        stop_recording(proc)
-        _log(f"finish: autosend={autosend} from_wake={from_wake} dur={duration:.1f} key={was_key} mode={was_mode}")
-        if tmp_dir is None:
-            if cycle_lock is not None:
-                try:
-                    cycle_lock.close()
-                except OSError:
-                    pass
+                return None
+            session = self._session
+            if session is not None:
+                self._session = None
+                self.recording = self.wake_rec = False
+                self._rec_key = self._rec_mode = None
+            return session
+
+    def _finish_record(self, *, generation=None, reason=None, autosend=False) -> None:
+        if self._live is not None:
+            if generation is None or generation == self._rec_gen:
+                self._live.stop()
             return
-        wav = Path(tmp_dir) / "rec.wav"
+        session = self._claim_record(generation)
+        if session is None:
+            return
+        duration = time.monotonic() - session.started
+        from_wake = session.trigger == "wake"
+        playback = session.trigger == "playback"
+        was_key, was_mode = session.key, session.mode
+        reason = reason or ("release" if was_mode == "hold" else was_mode)
+        session.trace(f"stop reason={reason}")
+        wav = session.directory / "rec.wav"
+        outcome = "error"
+        delivery = "skipped"
         try:
+            stop_recording(session.proc)
             if duration < MIN_RECORDING:
+                outcome = "short"
                 _write_state(state="idle")
                 _notify("shipboard", "Recording too short")
                 return
             if not wav.is_file() or wav.stat().st_size == 0:
+                outcome = "empty"
                 _write_state(state="error")
                 _notify("shipboard", "Error: empty recording file")
                 return
@@ -406,53 +425,61 @@ class _Daemon:
                 trig += f", {duration:.0f}s"
             _notify("shipboard", f"Processing speech... ({trig})")
             _write_state(state="processing")
+            session.trace("processing")
             try:
                 if playback:
-                    text, preview = _transcribe_copy(wav, language=LIVE_LANGUAGE)
+                    _, preview = _transcribe_copy(wav, language=LIVE_LANGUAGE)
                 else:
-                    text, preview = _transcribe_copy(wav)
-                _log(f"stt ok ({len(text)} chars) result: {preview!r}")
+                    _, preview = _transcribe_copy(wav)
+                outcome = "ok"
+                delivery = "copied"
             except RuntimeError as exc:
-                _log(f"stt error: {exc}")
+                outcome = "no_speech" if str(exc) == "Nothing recognized" else "stt_error"
+                if isinstance(exc, ClipboardError):
+                    outcome, delivery = "ok", "copy_error"
                 msg = str(exc)
                 if msg != "Nothing recognized":
                     # whisper down / cold / timed out: keep the audio so the
                     # words are not lost (the temp dir is removed below).
                     saved = save_failed(wav)
                     if saved is not None:
-                        _log(f"kept failed recording: {saved}")
+                        session.trace("retry_saved")
                         msg += " — recording kept, run `shipboard retry`"
                 _write_state(
                     state="idle" if str(exc) == "Nothing recognized" else "error",
                 )
                 _notify("shipboard", msg)
                 return
-            if autosend:
+            if self._closing:
+                delivery = "cancelled"
+                return
+            if session.autosend or autosend:
                 if from_wake:
-                    self._inject_q.put(BOTH_SEND_ENTER)
-                else:
-                    try:
-                        send_keys(enter=BOTH_SEND_ENTER)
-                    except Exception as exc:
-                        _write_state(state="error")
-                        _notify("shipboard", f"Copied, but not sent: {exc}")
-                        return
+                    with self._rec_claim:
+                        if self._closing:
+                            delivery = "cancelled"
+                        else:
+                            self._inject_q.put((BOTH_SEND_ENTER, session))
+                            delivery = "queued"
+                    return
+                try:
+                    send_keys(enter=BOTH_SEND_ENTER)
+                    delivery = "sent"
+                except Exception as exc:
+                    delivery = "send_error"
+                    _write_state(state="error")
+                    _notify("shipboard", f"Copied, but not sent: {exc}")
+                    return
                 _write_state(state="sent")
                 _notify("shipboard", f"Sent: {preview}")
             else:
                 _write_state(state="copied")
                 _notify("shipboard", f"Copied: {preview}")
         finally:
-            try:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            except AttributeError:
-                pass
-            if cycle_lock is not None:
-                try:
-                    cycle_lock.close()
-                except OSError:
-                    pass
-
+            shutil.rmtree(session.directory, ignore_errors=True)
+            if delivery != "queued":
+                session.trace(f"complete processing={outcome} delivery={delivery}")
+                session.lock.close()
             if playback:
                 # evdev timestamps use CLOCK_REALTIME by default. A press queued
                 # during synchronous inference must not start a later recording.
@@ -478,30 +505,52 @@ class _Daemon:
         Without this the pw-record child outlives the daemon and keeps the
         microphone open. Safe to call when idle and more than once.
         """
+        self._stop_event.set()
         if getattr(self, "_live", None) is not None:
             self._live.stop(cancel=True)
             self._live.join(timeout=2)
             self._live = None
         with self._rec_claim:
-            proc, self.rec_proc = self.rec_proc, None
-            lock = getattr(self, "_cycle_lock", None)
-            self._cycle_lock = None
-            tmp_dir = getattr(self, "_tmp_dir", None)
-            self._tmp_dir = None
-            self.recording = False
-            self.wake_rec = False
-        if proc is not None:
+            self._closing = True
+        session = self._claim_record()
+        if session:
+            self._cancel(session)
+        self._drain_injections(cancel=True)
+
+    @staticmethod
+    def _cancel(session: _Recording) -> None:
+        session.trace("stop reason=cancel")
+        try:
+            stop_recording(session.proc)
+        except Exception as exc:
+            session.trace(f"stop_error={type(exc).__name__}")
+        finally:
+            shutil.rmtree(session.directory, ignore_errors=True)
+            session.lock.close()
+            session.trace("complete processing=cancelled delivery=skipped")
+
+    def _drain_injections(self, *, cancel=False) -> None:
+        while True:
             try:
-                stop_recording(proc)
+                enter, session = self._inject_q.get_nowait()
+            except queue.Empty:
+                return
+            delivery = "cancelled"
+            try:
+                if not cancel:
+                    send_keys(enter=enter)
+                    delivery = "sent"
+                    if session:
+                        _write_state(state="sent")
+                        _notify("shipboard", "Sent")
             except Exception as exc:
-                _log(f"shutdown: stopping recorder failed: {exc!r}")
-        if tmp_dir is not None:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        if lock is not None:
-            try:
-                lock.close()
-            except OSError:
-                pass
+                delivery = "send_error"
+                _write_state(state="error")
+                _notify("shipboard", f"Failed to send: {exc}")
+            finally:
+                if session:
+                    session.trace(f"complete processing=ok delivery={delivery}")
+                    session.lock.close()
 
     def _do_action(self, action: str, key: str, mode: str) -> None:
         if not action:
@@ -526,13 +575,9 @@ class _Daemon:
             if self.recording:
                 # if same key toggles, finish; else ignore if another recording active
                 if self._rec_key == key and not self._stop_blocked():
-                    # finishing same key — autosend already set? override if needed
-                    self.autosend = autosend or self.autosend
-                    self._finish_record()
+                    self._finish_record(autosend=autosend)
                 return
-            self._start_record(key=key, mode=mode)
-            if self.recording:
-                self.autosend = autosend
+            if self._start_record(key=key, mode=mode, autosend=autosend):
                 # tap AND toggle have no "release to stop" (tap: the release
                 # already fired the start; toggle: same gesture when toggle
                 # overrides tap), so a single press needs its own stop signal:
@@ -580,7 +625,7 @@ class _Daemon:
                     if (self.recording and gen == self._rec_gen
                             and self._rec_mode in ("tap", "toggle")):
                         _log(f"silence stop: {TAP_STOP_SILENCE:.1f}s quiet — finishing")
-                        self._finish_record(generation=gen)
+                        self._finish_record(generation=gen, reason="silence")
                     break
         finally:
             try:
@@ -714,10 +759,9 @@ class _Daemon:
         import evdev
 
         _write_state(state="running", pid=os.getpid())
-        stop_event = threading.Event()
         if WAKEWORD_ENABLED:
             threading.Thread(
-                target=_wake_listen, args=(self, stop_event), daemon=True
+                target=_wake_listen, args=(self, self._stop_event), daemon=True
             ).start()
         devices = _watch_devices()
         if not devices and KEY_BINDINGS:
@@ -738,15 +782,7 @@ class _Daemon:
         rescan_at = time.monotonic() + _RESCAN_INTERVAL
         while True:
             now = time.monotonic()
-            while True:
-                try:
-                    _enter = self._inject_q.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    send_keys(enter=_enter)
-                except Exception as exc:
-                    _notify("shipboard", f"Failed to send: {exc}")
+            self._drain_injections()
             self._reap_live()
             # hold threshold expiry
             for code, deadline in list(self._pending_hold.items()):
@@ -771,12 +807,10 @@ class _Daemon:
                             self._do_action(hold, key, "hold")
                         except Exception as exc:
                             _log(f"hold action error: {exc!r}")
-                        # _do_action may have started; ensure mode is hold
-                        if self.recording:
-                            self._rec_mode = "hold"
+            generation = self._rec_gen
             if self.recording and now - self.rec_t0 > MAX_HOLD:
                 try:
-                    self._finish_record()
+                    self._finish_record(generation=generation, reason="max_hold")
                 except Exception as exc:
                     _log(f"max-hold finish error: {exc!r}")
 

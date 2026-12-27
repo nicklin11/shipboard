@@ -6,10 +6,8 @@ a toggle-started recording hung until max_hold).
 Stubs the side-effecting module functions (notify, stop, STT, state) and
 drives the REAL _finish_record.
 """
-import queue
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -39,19 +37,12 @@ _REAL_MAX_HOLD = sbd.MAX_HOLD
 
 
 def make_daemon(backdate, mode="toggle", key="rightalt"):
-    d = object.__new__(sbd._Daemon)
-    d.recording = True
-    d.rec_proc = object()
-    d.rec_t0 = time.monotonic() - backdate
-    d.autosend = False
-    d._rec_key = key
-    d._rec_mode = mode
-    d._rec_claim = threading.Lock()
-    d._cycle_lock = None
-    d._inject_q = queue.Queue()
+    d = sbd._Daemon()
     tmp = Path(tempfile.mkdtemp(prefix="sb-test-"))
     (tmp / "rec.wav").write_bytes(b"\x00" * 64)
-    d._tmp_dir = tmp
+    d.recording = True
+    d._session = sbd._Recording("key", mode, key, False, time.monotonic() - backdate,
+                                object(), tmp, tempfile.TemporaryFile(), "fixture")
     return d
 
 

@@ -37,3 +37,89 @@ if failures:
     print(f"{len(failures)} FAILED: " + ", ".join(failures))
     raise SystemExit(1)
 print("all transcript privacy checks passed")
+
+# Even with previews enabled, lifecycle traces contain only metadata.
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
+
+from shipboard import daemon as sb
+
+
+def record(path):
+    path.write_bytes(b"fixture")
+    return object()
+
+
+with tempfile.TemporaryDirectory() as directory:
+    logs = []
+    clock = Mock(monotonic=Mock(return_value=10.0))
+    with patch.multiple(sb, LOCK_PATH=Path(directory) / "lock", KEEP_AUDIO_DIR=None,
+                        start_recording=record, record_wav=record, time=clock,
+                        _notify=Mock(), _log=logs.append, _write_state=Mock(),
+                        stop_recording=Mock(), send_keys=Mock(),
+                        _transcribe_copy=Mock(return_value=("hunter2", "hunter2"))):
+        daemon = sb._Daemon()
+        assert daemon._start_record(wake=True, autosend=True)
+        session = daemon._session
+        clock.monotonic.return_value += sb.MAX_HOLD + 1
+        daemon._finish_record(reason="max_hold")
+        assert not session.lock.closed and not session.directory.exists()
+        assert not daemon._start_record("x", "hold")
+        daemon._drain_injections()
+        sb.send_keys.assert_called_once_with(enter=sb.BOTH_SEND_ENTER)
+        assert session.lock.closed
+        assert all(f"session={session.id} trigger=wake" in line for line in logs)
+        assert "reason=max_hold" in logs[1] and "delivery=sent" in logs[-1]
+        assert "hunter2" not in str(logs)
+
+        for mode in ("hold", "toggle", "tap"):
+            logs.clear()
+            assert daemon._start_record("x", mode)
+            session = daemon._session
+            clock.monotonic.return_value += 2
+            daemon._finish_record(generation=daemon._rec_gen - 1, reason="silence")
+            assert daemon._session is session
+            barrier = threading.Barrier(3)
+            sb.stop_recording.reset_mock()
+            sb._transcribe_copy.reset_mock()
+
+            def finish(reason):
+                barrier.wait(timeout=5)
+                daemon._finish_record(reason=reason)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(finish, ["silence", "release", "max_hold"]))
+            assert sum("complete" in line for line in logs) == 1
+            sb.stop_recording.assert_called_once()
+            sb._transcribe_copy.assert_called_once()
+            assert session.lock.closed and not session.directory.exists()
+
+        assert daemon._start_record("x", "toggle", playback=True)
+        clock.monotonic.return_value += 2
+        sb._transcribe_copy.side_effect = RuntimeError("private backend exception")
+        with patch.object(sb, "save_failed", return_value=Path("private")) as save:
+            daemon._finish_record()
+            save.assert_called_once()
+        assert "processing=stt_error" in logs[-1] and "private" not in str(logs)
+        sb._transcribe_copy.side_effect = sb.ClipboardError("private clipboard")
+        assert daemon._start_record("x", "hold")
+        clock.monotonic.return_value += 2
+        with patch.object(sb, "save_failed", return_value=None):
+            daemon._finish_record()
+        assert "processing=ok delivery=copy_error" in logs[-1]
+        sb._transcribe_copy.side_effect = None
+        sb.send_keys.side_effect = RuntimeError("private injection")
+        assert daemon._start_record(wake=True, autosend=True)
+        session = daemon._session
+        clock.monotonic.return_value += 2
+        daemon._finish_record(reason="silence")
+        daemon._drain_injections()
+        assert session.lock.closed and "delivery=send_error" in logs[-1]
+        assert "private" not in str(logs)
+        assert daemon._start_record(wake=True)
+        session = daemon._session
+        daemon.shutdown()
+        assert "processing=cancelled" in logs[-1]
+        assert session.lock.closed and not session.directory.exists()

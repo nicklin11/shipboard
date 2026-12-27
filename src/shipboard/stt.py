@@ -258,6 +258,10 @@ def _strip_credits(text: str) -> str:
     return " ".join(_CREDIT.sub(" ", text).split())
 
 
+class ClipboardError(RuntimeError):
+    """Recognition succeeded but the clipboard could not be updated."""
+
+
 def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, str]:
     """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
     what may be shown/logged: a text prefix only if show_transcript is on.
@@ -272,7 +276,7 @@ def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, st
     try:
         copy_to_clipboard(text)
     except Exception as exc:
-        raise RuntimeError(f"Copy failed: {exc}") from exc
+        raise ClipboardError(f"Copy failed: {exc}") from exc
     if SHOW_TRANSCRIPT:
         preview = text if len(text) <= 100 else text[:100] + "…"
     else:

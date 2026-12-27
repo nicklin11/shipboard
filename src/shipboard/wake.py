@@ -25,6 +25,12 @@ _WAKE_SILENCE_RMS = WAKEWORD_SILENCE_LEVEL / 32768.0
 _SHERPA_MODEL_DIR = _WAKE_MODELS_DIR / \
     "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
 _SHERPA_KEYWORDS_FILE = _WAKE_MODELS_DIR / "sherpa-kws-keywords.txt"
+_SHERPA_MODEL_FILES = (
+    "tokens.txt", "en.phone",
+    "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+    "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
+    "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+)
 _SHERPA_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
                "kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
                ".tar.bz2")
@@ -46,11 +52,7 @@ def _parse_keywords(spec: str) -> list[tuple[str, str]]:
 
 
 def _ensure_sherpa_model() -> bool:
-    needed = ["tokens.txt", "en.phone",
-              "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
-              "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
-              "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx"]
-    if all((_SHERPA_MODEL_DIR / f).is_file() for f in needed):
+    if all((_SHERPA_MODEL_DIR / f).is_file() for f in _SHERPA_MODEL_FILES):
         return True
     _WAKE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     _log("wakeword: downloading sherpa-onnx KWS model (~17MB) ...")
@@ -65,10 +67,18 @@ def _ensure_sherpa_model() -> bool:
                 raise RuntimeError("tarfile safe-extract filter unavailable; "
                                    "upgrade Python to >=3.11.4")
         tmp.unlink(missing_ok=True)
-        return all((_SHERPA_MODEL_DIR / f).is_file() for f in needed)
+        return all((_SHERPA_MODEL_DIR / f).is_file() for f in _SHERPA_MODEL_FILES)
     except Exception as exc:
         _log(f"wakeword: sherpa model download failed: {exc}")
         return False
+
+
+def _keyword_lines() -> list[str]:
+    # zh-en model: phone+ppinyin keywords; the original phrase goes after
+    # '@' with spaces replaced by underscores (the spotter reports that
+    # form), so 'alter send' comes back as 'ALTER_SEND'.
+    return [f"{phrase.upper()} @{phrase.upper().replace(' ', '_')}"
+            for phrase, _ in _parse_keywords(WAKEWORD_KEYWORDS)]
 
 
 def _ensure_sherpa_keywords() -> bool:
@@ -83,11 +93,7 @@ def _ensure_sherpa_keywords() -> bool:
     tokens = _SHERPA_MODEL_DIR / "tokens.txt"
     lexicon = _SHERPA_MODEL_DIR / "en.phone"
     raw = _WAKE_MODELS_DIR / "sherpa-kws-raw.txt"
-    # zh-en model: phone+ppinyin keywords; the original phrase goes after
-    # '@' with spaces replaced by underscores (the spotter reports that
-    # form), so 'alter send' comes back as 'ALTER_SEND'.
-    lines = [f"{phrase.upper()} @{phrase.upper().replace(' ', '_')}"
-             for phrase, _ in _parse_keywords(WAKEWORD_KEYWORDS)]
+    lines = _keyword_lines()
     raw_text = "\n".join(lines) + "\n"
     if (_SHERPA_KEYWORDS_FILE.is_file() and raw.is_file()
             and raw.read_text() == raw_text):
@@ -100,7 +106,7 @@ def _ensure_sherpa_keywords() -> bool:
         encoded = text2token([phrase], tokens=str(tokens),
                              tokens_type="phone+ppinyin", lexicon=str(lexicon))
         if not encoded or not encoded[0]:
-            _log(f"wakeword: keyword {line!r} not tokenized — skipped")
+            _log("wakeword: keyword not tokenized — check configured phrases")
             continue
         outputs.append(" ".join([*encoded[0], label]))
     if not outputs:
@@ -213,15 +219,26 @@ def _listen(self, stop_event):
     next_level_log = 0.0
     try:
         while not stop_event.is_set():
-            raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))  # 80 ms
-            if not raw:
-                return "audio stream ended, check PipeWire source"
-            audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            try:
+                raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))  # 80 ms
+                if not raw:
+                    code = proc.poll()
+                    detail = "EOF" if code is None else f"exit {code}"
+                    return (f"pw-cat audio stream ended ({detail}), "
+                            "check PipeWire source and restart shipboard")
+                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            except (OSError, ValueError) as exc:
+                # Exception text can include device names or audio data.
+                detail = type(exc).__name__
+                if isinstance(exc, OSError) and exc.errno is not None:
+                    detail += f" errno {exc.errno}"
+                return (f"pw-cat audio read failed ({detail}), "
+                        "check PipeWire source and restart shipboard")
             now = time.monotonic()
             rms = float(np.sqrt(np.mean(audio ** 2)))
 
             if not announced:
-                _log(f"wakeword: listening ({detector.describe()})")
+                _log("wakeword: listening (sherpa)")
                 _notify("shipboard", f"Wake word on: {detector.describe()}")
                 announced = True
 
@@ -233,17 +250,16 @@ def _listen(self, stop_event):
             # While a wake-triggered recording is running: stop on silence
             # or the max-record cap. Silence is ignored during the post-
             # trigger grace period (user needs a beat to start dictating).
+            gen = self._rec_gen
             if self.recording and self.wake_rec:
-                gen = self._rec_gen
                 if timer is None or timer.start != self.rec_t0:
                     timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
                                          WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
                 stop, meter = timer.feed(now, rms)
                 _write_state(listener="listening", read=now, meter=meter, gen=gen)
                 if stop or now - timer.start > MAX_HOLD:
-                    reason = "silence" if stop else "max record"
-                    _log(f"wakeword: {reason} — finishing recording")
-                    self._finish_record(from_wake=True, generation=gen)
+                    self._finish_record(generation=gen,
+                                        reason="silence" if stop else "max_hold")
                 continue
 
             _write_state(listener="listening", read=now)
@@ -253,25 +269,14 @@ def _listen(self, stop_event):
             if phrase:
                 last_trigger = now
                 action = detector.action_for(phrase)
-                _log(f"wakeword: DETECTED {phrase!r} -> {action}")
+                _log(f"wakeword: DETECTED -> {action}")
                 if action == "paste":
                     _notify("shipboard", f"Paste (wake word: {phrase})")
-                    self._inject_q.put(SCROLL_SEND_ENTER)
+                    self._inject_q.put((SCROLL_SEND_ENTER, None))
                     continue
                 _notify("shipboard", f"Wake word detected: {phrase}")
-                self.wake_rec = True
-                self._start_record()
-                if not self.recording:
-                    self.wake_rec = False  # start failed/lock busy: nothing to control
-                # autosend is set AFTER _start_record: the latter resets
-                # autosend=False at the start of every recording, so setting
-                # it before was silently wiped (wake record_send never sent).
-                # Same order as the key path (_on_pause/_on_scrolllock).
-                self.autosend = action == "record_send" and self.recording
-                _log(f"wakeword: trigger autosend={self.autosend} wake_rec={self.wake_rec}")
+                self._start_record(wake=True, autosend=action == "record_send")
                 timer = None
-    except (OSError, ValueError):
-        return "audio read failed, check PipeWire source"
     finally:
         try:
             proc.terminate()
