@@ -1,5 +1,7 @@
 """CLI logging checks without starting a real microphone listener."""
 import io
+import select
+import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stdout, redirect_stderr
@@ -39,7 +41,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def spawn(*args, **kwargs):
         assert kwargs["stderr"] == cli.subprocess.STDOUT
-        kwargs["stdout"].write("detached\n")
+        assert kwargs["stdout"] == subprocess.DEVNULL
+        assert args[0][-1] == f"--log={path}"
+        with patch.object(cli, "_daemon_main", lambda: print("detached") or 0):
+            assert run(args[0][-1]) == 0
 
     with patch.object(cli, "_daemon_pids", return_value=[]), \
             patch.object(cli, "_daemon_running", return_value=False), \
@@ -56,3 +61,79 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "journalctl" in str(exc)
         else:
             raise AssertionError("must not replace a managed daemon")
+
+
+def test_foreground_rotation(tmp_path):
+    path = tmp_path / "voice.log"
+    path.touch(mode=0o644)
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(cli, "_LOG_BYTES", 12), patch.object(cli, "_daemon_main", foreground), \
+            redirect_stdout(out), redirect_stderr(err):
+        for _ in range(4):
+            assert run("--log", str(path)) == 0
+    assert out.getvalue() == "mic level\n" * 4
+    assert err.getvalue().count("diagnostic") == 4
+    assert len(list(tmp_path.iterdir())) == 4
+    for i, expected in enumerate(["diagnostic\n", "mic level\n"] * 2):
+        log = Path(f"{path}.{i}") if i else path
+        assert log.read_text() == expected
+        assert log.stat().st_mode & 0o777 == 0o600
+
+
+def test_detached_rotation_and_follow(tmp_path):
+    path = tmp_path / "voice log"
+    path.write_text("before\n")
+    popen = subprocess.Popen
+    children = []
+
+    def spawn(command, **kwargs):
+        # Replace only the real microphone entry point in a detached interpreter.
+        code = f"""
+import sys
+sys.path.insert(0, {str(Path(cli.__file__).resolve().parents[1])!r})
+from shipboard import cli
+cli._LOG_BYTES = 11
+def fake_daemon():
+    print('after', file=sys.stderr)
+    print('done')
+    return 0
+cli._daemon_main = fake_daemon
+raise SystemExit(cli.main())
+"""
+        children.append(popen([*command[:3], "-c", code, *command[5:]], **kwargs))
+        return children[-1]
+
+    def follow(command):
+        with popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as reader:
+            try:
+                assert select.select([reader.stdout], [], [], 5)[0]
+                assert reader.stdout.readline() == b"before\n"
+                with patch.object(cli, "_daemon_pids", return_value=[]), \
+                        patch.object(cli.subprocess, "Popen", spawn):
+                    assert run("start", "--log", str(path)) == 0
+                assert children[0].wait(timeout=5) == 0
+                assert select.select([reader.stdout], [], [], 10)[0]
+                assert reader.stdout.readline() == b"after\n"
+                assert path.read_text() == "after\ndone\n"
+            finally:
+                reader.terminate()
+        return subprocess.CompletedProcess(command, 0)
+
+    with patch.object(cli.subprocess, "run", follow):
+        assert run("logs", "-f", str(path)) == 0
+    assert Path(f"{path}.1").read_text() == "before\n"
+
+
+def test_long_unicode_write(tmp_path):
+    path = tmp_path / "voice.log"
+    with patch.object(cli, "_LOG_BYTES", 9), cli._open_log(path, None) as log:
+        log.write("🎤" * 7)
+    logs = [Path(f"{path}.{i}") for i in (3, 2, 1)] + [path]
+    assert all(log.stat().st_size <= 9 for log in logs)
+    assert "".join(log.read_text() for log in logs) == "🎤" * 7
+
+
+if __name__ == "__main__":
+    for check in (test_foreground_rotation, test_detached_rotation_and_follow, test_long_unicode_write):
+        with tempfile.TemporaryDirectory() as directory:
+            check(Path(directory))

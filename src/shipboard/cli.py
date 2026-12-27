@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
+import threading
 import sys
 import time
 from pathlib import Path
@@ -44,6 +46,63 @@ def _daemon_pids() -> list[int]:
 
 
 DEFAULT_LOG = STATE_PATH.with_name("daemon.log")
+_LOG_BYTES = 5 * 1024 * 1024
+_LOG_BACKUPS = 3
+
+
+class _RotatingLog:
+    """One byte budget shared by the daemon's stdout and stderr writers."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.stream = self._open()
+
+    def _open(self):
+        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY |
+                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("expected a regular log file")
+            os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "ab", buffering=0)
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _rotate(self):
+        for index in range(_LOG_BACKUPS, 0, -1):
+            source = self.path if index == 1 else Path(f"{self.path}.{index - 1}")
+            try:
+                source.replace(f"{self.path}.{index}")
+            except FileNotFoundError:
+                continue
+        new = self._open()
+        self.stream.close()
+        self.stream = new
+
+    def write(self, text):
+        data = memoryview(text.encode("utf-8", errors="backslashreplace"))
+        with self.lock:
+            while data:
+                room = _LOG_BYTES - self.stream.tell()
+                if len(data) > room and room < _LOG_BYTES:
+                    self._rotate()
+                    room = _LOG_BYTES
+                # Keep even a very long diagnostic within the byte limit.
+                end = min(room, len(data))
+                while end < len(data) and data[end] & 0xC0 == 0x80:
+                    end -= 1
+                if not end:
+                    raise ValueError("log limit too small for a UTF-8 character")
+                data = data[self.stream.write(data[:end]):]
+
+    def flush(self):
+        with self.lock:
+            self.stream.flush()
+
+    def close(self):
+        self.stream.close()
 
 
 def _add_log_option(parser):
@@ -58,12 +117,11 @@ def _open_log(path, parser):
     path = path.expanduser()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        stream = open(path, "a", encoding="utf-8", buffering=1,
-                           opener=lambda name, flags: os.open(name, flags, 0o600))
+        stream = _RotatingLog(path)
     except OSError as exc:
         parser.error(f"cannot open log: {exc}")
     print(f"shipboard: log file {path}", file=sys.stderr)
-    return stream
+    return closing(stream)
 
 
 class _Tee:
@@ -99,10 +157,15 @@ def _logs_main(argv):
 
 
 def _spawn_daemon(logfile):
+    # The child owns rotation. An inherited file descriptor would keep
+    # writing to the original inode after renaming the log.
+    command = [sys.executable, "-u", "-P", "-m", "shipboard"]
+    if logfile:
+        command.append(f"--log={logfile.path}")
     subprocess.Popen(
-        [sys.executable, "-u", "-P", "-m", "shipboard"],
+        command,
         start_new_session=True, stdin=subprocess.DEVNULL,
-        stdout=logfile if logfile else subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
     )
 
 
