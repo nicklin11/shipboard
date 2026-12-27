@@ -91,39 +91,23 @@ def _ensure_sherpa_keywords() -> bool:
     if (_SHERPA_KEYWORDS_FILE.is_file() and raw.is_file()
             and raw.read_text() == raw_text):
         return True
-    raw.write_text(raw_text)
-    cli = _WAKE_VENV / "bin" / "sherpa-onnx-cli"
+    from sherpa_onnx import text2token
+
     outputs: list[str] = []
-    try:
-        for i, line in enumerate(lines):
-            one_raw = _WAKE_MODELS_DIR / f"sherpa-kws-one-{i}.raw"
-            one_out = _WAKE_MODELS_DIR / f"sherpa-kws-one-{i}.txt"
-            try:
-                one_raw.write_text(line + "\n")
-                r = subprocess.run(
-                    [str(cli), "text2token", str(one_raw),
-                     "--tokens", str(tokens),
-                     "--tokens-type", "phone+ppinyin",
-                     "--lexicon", str(lexicon), str(one_out)],
-                    capture_output=True, timeout=60,
-                )
-                if r.returncode == 0 and one_out.is_file():
-                    tokenized = one_out.read_text().strip()
-                    if tokenized:
-                        outputs.append(tokenized)
-                        continue
-                _log(f"wakeword: keyword {line!r} not tokenized"
-                     f" (missing from en.phone lexicon?) — skipped")
-            finally:
-                one_raw.unlink(missing_ok=True)
-                one_out.unlink(missing_ok=True)
-    except Exception as exc:
-        _log(f"wakeword: text2token failed: {exc}")
-        return False
+    for line in lines:
+        phrase, label = line.rsplit(" ", 1)
+        encoded = text2token([phrase], tokens=str(tokens),
+                             tokens_type="phone+ppinyin", lexicon=str(lexicon))
+        if not encoded or not encoded[0]:
+            _log(f"wakeword: keyword {line!r} not tokenized — skipped")
+            continue
+        outputs.append(" ".join([*encoded[0], label]))
     if not outputs:
         _log("wakeword: no keywords tokenized — listener off")
         return False
+    raw.unlink(missing_ok=True)
     _SHERPA_KEYWORDS_FILE.write_text("\n".join(outputs) + "\n")
+    raw.write_text(raw_text)
     return True
 
 
@@ -183,22 +167,21 @@ def _wake_listen(self, stop_event: threading.Event) -> None:
     # onnxruntime's intra-op threads busy-spin when idle (3 sessions =
     # encoder/decoder/joiner = ~3 cores of pure spin). Make them sleep.
     os.environ.setdefault("ORT_DISABLE_SPIN_WAIT", "1")
-    # sherpa-onnx lives in the shipboard venv; make it
-    # importable from the system python the daemon runs under.
+    # Prefer the installed wake extra. Keep legacy environments as a fallback.
     try:
         for sp in (_WAKE_VENV / "lib").glob("python*/site-packages"):
-            sys.path.insert(0, str(sp))
+            sys.path.append(str(sp))
         import numpy as np
-    except Exception as exc:
-        _log(f"wakeword: deps unavailable ({exc}) — listener off")
-        return
-    try:
+        import sherpa_onnx  # noqa: F401 - check before downloading the model
         if not _ensure_sherpa_model() or not _ensure_sherpa_keywords():
             _log("wakeword: sherpa model/keywords unavailable — listener off")
             return
         detector = _SherpaKws()
         _log(f"wakeword: listening ({detector.describe()})")
         _notify("shipboard", f"Wake word on: {detector.describe()}")
+    except ImportError as exc:
+        _log(f"wakeword: {exc} — install shipboard[wake] and restart")
+        return
     except Exception as exc:
         _log(f"wakeword: engine init failed: {exc}")
         return

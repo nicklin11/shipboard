@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+wake = ["sherpa-onnx>=2.0.4", "numpy>=1.24", "sentencepiece", "pypinyin"]
 live = ["sherpa-onnx>=2.0.4", "numpy>=1.24"]
 
 [project.scripts]

@@ -269,8 +269,19 @@ wakeword_grace = 3.0              # ignore silence right after a trigger
 wakeword_stop_silence = 2.5       # seconds of silence end the recording
 ```
 
-The listener lives in a separate venv (`~/.local/share/shipboard-venv`,
-sherpa-onnx + numpy); models go to `~/.local/share/shipboard/models/`.
+From a checkout, install the wake dependencies and restart the daemon after
+setting `wakeword_enabled = true`:
+
+```bash
+pipx install '.[wake]'  # new installation
+# For an existing pipx installation, use this instead
+# pipx runpip shipboard install '.[wake]'
+shipboard restart
+```
+
+Use `.[live,wake]` for both playback transcription and wake words.
+Models are stored in `~/.local/share/shipboard/models/`. Existing installations
+can still load dependencies from `~/.local/share/shipboard-venv`.
 
 ## CLI reference
 
