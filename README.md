@@ -283,6 +283,23 @@ Use `.[live,wake]` for both playback transcription and wake words.
 Models are stored in `~/.local/share/shipboard/models/`. Existing installations
 can still load dependencies from `~/.local/share/shipboard-venv`.
 
+## Daemon logs
+
+```bash
+shipboard --log                    # foreground, print and save
+shipboard restart --log            # restart detached with file logging
+shipboard logs                     # show the last 50 lines
+shipboard logs -f                  # keep following, Ctrl+C exits the viewer
+```
+
+Choose one launch command. Restarting interrupts an active recording.
+Logging is opt-in for each launch. The default file is
+`~/.local/state/shipboard/daemon.log` next to the state file.
+Pass a custom path with `shipboard start --log ~/voice.log` and read it
+with `shipboard logs -f ~/voice.log`. The `daemon` alias also accepts
+`--log`. Files append across runs and can contain private information.
+For a running systemd service use `journalctl --user -u shipboard -f`.
+
 ## CLI reference
 
 | Command | What it does |

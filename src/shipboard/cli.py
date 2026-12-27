@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import json
 import os
@@ -19,7 +20,7 @@ from .config import (DAEMON_LOCK_PATH, LOCK_PATH, SCROLL_SEND_ENTER,
 from .daemon import _Daemon, run_record_cycle
 from .failed import list_failed
 from .locks import open_lock
-from .logstate import _daemon_running, _status_main
+from .logstate import STATE_PATH, _daemon_running, _status_main
 from .setup_tui import _config_main, _setup_main, _tui_main
 from .stt import (segments_to_timestamped_text, transcribe, transcribe_segments)
 
@@ -42,27 +43,94 @@ def _daemon_pids() -> list[int]:
     return [pid]
 
 
-def _restart_daemon() -> str:
+DEFAULT_LOG = STATE_PATH.with_name("daemon.log")
+
+
+def _add_log_option(parser):
+    parser.add_argument("--log", "--log-file", nargs="?", type=Path,
+                        const=DEFAULT_LOG, metavar="PATH",
+                        help=f"append daemon output to PATH (default {DEFAULT_LOG})")
+
+
+def _open_log(path, parser):
+    if path is None:
+        return nullcontext()
+    path = path.expanduser()
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = open(path, "a", encoding="utf-8", buffering=1,
+                           opener=lambda name, flags: os.open(name, flags, 0o600))
+    except OSError as exc:
+        parser.error(f"cannot open log: {exc}")
+    print(f"shipboard: log file {path}", file=sys.stderr)
+    return stream
+
+
+class _Tee:
+    def __init__(self, console, logfile):
+        self.console = console
+        self.logfile = logfile
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+    def write(self, text):
+        self.logfile.write(text)
+        return self.console.write(text)
+
+    def flush(self):
+        self.logfile.flush()
+        self.console.flush()
+
+
+def _logs_main(argv):
+    parser = argparse.ArgumentParser(prog="shipboard logs")
+    parser.add_argument("-f", "--follow", action="store_true")
+    parser.add_argument("path", nargs="?", type=Path, default=DEFAULT_LOG)
+    args = parser.parse_args(argv)
+    path = args.path.expanduser()
+    if not path.is_file():
+        parser.error(f"no log at {path}. Start logging with shipboard --log")
+    try:
+        return subprocess.run(["tail", "-n", "50", *(["-F"] if args.follow else []),
+                               "--", str(path)]).returncode
+    except KeyboardInterrupt:
+        return 0
+
+
+def _spawn_daemon(logfile):
+    subprocess.Popen(
+        [sys.executable, "-u", "-P", "-m", "shipboard"],
+        start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=logfile if logfile else subprocess.DEVNULL, stderr=subprocess.STDOUT,
+    )
+
+
+def _restart_daemon(logfile=None) -> str:
+    try:
+        action = "is-active" if logfile else "restart"
         r = subprocess.run(
-            ["systemctl", "--user", "restart", "shipboard"],
+            ["systemctl", "--user", action, "shipboard"],
             capture_output=True, timeout=15,
         )
         if r.returncode == 0:
+            if logfile:
+                raise SystemExit("shipboard: systemd manages this daemon. "
+                                 "View logs with journalctl --user -u shipboard -f")
             return "restarted via systemd"
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     for pid in _daemon_pids():
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    time.sleep(0.4)  # let the old daemon release its flock
-    subprocess.Popen(
-        [sys.executable, str(Path(sys.argv[0]).resolve())],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    deadline = time.monotonic() + 6
+    while _daemon_running():
+        if time.monotonic() >= deadline:
+            raise SystemExit("shipboard: old daemon still running")
+        time.sleep(0.05)
+    _spawn_daemon(logfile)
     return "restarted (detached)"
 
 
@@ -98,16 +166,12 @@ def _daemon_main() -> int:
     return 0
 
 
-def _start_daemon() -> int:
+def _start_daemon(logfile=None) -> int:
     """Start the daemon detached; alias for the `daemon`/`start` subcommands."""
     if _daemon_pids():
         print("shipboard: daemon already running", file=sys.stderr)
         return 0
-    subprocess.Popen(
-        [sys.executable, str(Path(sys.argv[0]).resolve())],
-        start_new_session=True,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    _spawn_daemon(logfile)
     print("shipboard: daemon started (detached)")
     return 0
 
@@ -127,9 +191,9 @@ def _stop_daemon() -> int:
     return 0
 
 
-def _restart_main() -> int:
+def _restart_main(logfile=None) -> int:
     """Restart the daemon (the `restart` subcommand)."""
-    print(f"shipboard: {_restart_daemon()}")
+    print(f"shipboard: {_restart_daemon(logfile)}")
     return 0
 
 
@@ -271,12 +335,18 @@ def main() -> int:
         return _tui_main()
     if sys.argv[1:2] in (["tui"], ["setup-tui"]):
         return _tui_main()
-    if sys.argv[1:2] in (["daemon"], ["start"]):
-        return _start_daemon()
+    if sys.argv[1:2] == ["logs"]:
+        return _logs_main(sys.argv[2:])
+    if sys.argv[1:2] in (["daemon"], ["start"], ["restart"]):
+        parser = argparse.ArgumentParser(prog=f"shipboard {sys.argv[1]}")
+        _add_log_option(parser)
+        args = parser.parse_args(sys.argv[2:])
+        with _open_log(args.log, parser) as logfile:
+            if sys.argv[1] == "restart":
+                return _restart_main(logfile)
+            return _start_daemon(logfile)
     if sys.argv[1:2] == ["stop"]:
         return _stop_daemon()
-    if sys.argv[1:2] == ["restart"]:
-        return _restart_main()
     if sys.argv[1:2] == ["live"]:
         from .live import live_main
         return live_main(sys.argv[2:])
@@ -293,7 +363,7 @@ def main() -> int:
         description=(
             "shipboard: voice daemon (Pause/Scroll Lock) + helpers.\n"
             "CLI subcommands: daemon/start (run detached), stop (SIGTERM), "
-            "restart (systemd or respawn), status (state), "
+            "restart (systemd or respawn), logs [-f] (view or follow), status (state), "
             "live (stream playback to the clipboard), "
             "process PATH (transcribe a recorded file to stdout), "
             "retry (re-transcribe the last recording kept after an STT failure), "
@@ -327,7 +397,14 @@ def main() -> int:
              "'[hh:mm:ss] text' lines, 'json' -> the raw segments array. "
              "Implies printing to stdout instead of copying",
     )
+    _add_log_option(parser)
     args = parser.parse_args()
+    if args.log is not None:
+        if args.send or args.file or args.seconds or args.no_copy or args.timestamps:
+            parser.error("--log is for daemon runs only")
+        with _open_log(args.log, parser) as logfile:
+            with redirect_stdout(_Tee(sys.stdout, logfile)), redirect_stderr(_Tee(sys.stderr, logfile)):
+                return _daemon_main()
 
     if args.send:
         return _send_main()
