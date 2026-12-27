@@ -26,7 +26,7 @@ Everything runs locally — no cloud, no audio leaves your machine.
 
 ## Privacy
 
-The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. By default notifications and the journal log show a character count, not the text; set `show_transcript = true` (setup → STT / whisper) to get a 100-character preview there. Runtime state never includes transcript previews.
+The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. Notifications show a character count by default. Set `show_transcript = true` (setup → STT / whisper) for a 100-character notification preview. Runtime state and session traces omit transcript previews.
 
 ## How the pieces fit
 
@@ -283,6 +283,24 @@ Use `.[live,wake]` for both playback transcription and wake words.
 Models are stored in `~/.local/share/shipboard/models/`. Existing installations
 can still load dependencies from `~/.local/share/shipboard-venv`.
 
+## Checking an installation
+
+Run `shipboard doctor` to check Python packages, PipeWire devices, key access,
+daemon health, wake assets and the local Whisper backend. It reads device
+capabilities and the audio graph without capturing audio or injecting keys.
+It checks the backend listener over TCP without sending an HTTP request.
+A sleeping backend with a working proxy is healthy.
+
+Exit code 0 means the selected checks passed, 1 means something failed or is
+missing, and 2 means at least one result is unknown with no confirmed failures.
+Live checks follow the configured hotkeys. Package discovery cannot verify
+native library compatibility, audio quality or successful inference.
+
+For a manual check, use a copy-only `record` binding with automatic sending
+disabled. Start and stop a short dictation, check the clipboard, then compare
+`shipboard status -v` and the session log. Repeat with a copy-only wake phrase
+if enabled. Confirm one completion per session and no injected keys.
+
 ## Daemon logs
 
 ```bash
@@ -298,6 +316,11 @@ Logging is opt-in for each launch. The default file is
 Pass a custom path with `shipboard start --log ~/voice.log` and read it
 with `shipboard logs -f ~/voice.log`. The `daemon` alias also accepts
 `--log`. Files append across runs and can contain private information.
+File logging captures Python stdout and stderr. The active file rotates at
+5 MiB and retains three backups (`.1` through `.3`, newest first). Logs use
+mode `0600`. The follow command tracks the current file across rotation.
+Search for a shared `session=` ID to connect the trigger, stop reason,
+processing and delivery result. Elapsed times are seconds since recording began.
 For a running systemd service use `journalctl --user -u shipboard -f`.
 
 ## CLI reference
@@ -307,6 +330,7 @@ For a running systemd service use `journalctl --user -u shipboard -f`.
 | `shipboard daemon` (alias `start`) | run the daemon detached (reports if already running) |
 | `shipboard stop` | SIGTERM to all daemon processes |
 | `shipboard restart` | restart via systemd if installed, else respawn detached |
+| `shipboard doctor` | read-only installation and service checks |
 | `shipboard status` | daemon / STT / keys / configured and actual wake listener state |
 | `shipboard status --verbose` | last audio read, recording trigger, elapsed time, limit and silence progress |
 | `shipboard setup` | numbered CLI dialog (sections: STT, Recording, Send, Keys, Wake words, Platform) |

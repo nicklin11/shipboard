@@ -385,6 +385,11 @@ def _retry_main(argv: list[str]) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["doctor"]:
+        from .doctor import doctor_main
+        argparse.ArgumentParser(prog="shipboard doctor",
+                                description="Check the installation without recording or waking Whisper.").parse_args(sys.argv[2:])
+        return doctor_main()
     if sys.argv[1:2] == ["status"]:
         parser = argparse.ArgumentParser(prog="shipboard status")
         parser.add_argument("--verbose", "-v", action="store_true")
@@ -428,7 +433,7 @@ def main() -> int:
         description=(
             "shipboard: voice daemon (Pause/Scroll Lock) + helpers.\n"
             "CLI subcommands: daemon/start (run detached), stop (SIGTERM), "
-            "restart (systemd or respawn), logs [-f] (view or follow), status (state), "
+            "restart (systemd or respawn), logs [-f] (view or follow), status (state), doctor (installation checks), "
             "live (stream playback to the clipboard), "
             "process PATH (transcribe a recorded file to stdout), "
             "retry (re-transcribe the last recording kept after an STT failure), "

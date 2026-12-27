@@ -343,7 +343,7 @@ def _guard_status(problems: list[str]) -> tuple[str, str, bool]:
     return "running", "unknown", False
 
 
-def _status(args: argparse.Namespace) -> int:
+def _status_snapshot() -> dict:
     problems: list[str] = []
     docker = _docker()
     state = health = "unknown"
@@ -397,7 +397,7 @@ def _status(args: argparse.Namespace) -> int:
         problems.append(f"{health_url} unreachable"
                         + ("" if proxy == "active" else " (proxy unit is not active)"))
 
-    snapshot = {
+    return {
         "ready": not problems,
         "container": {"name": CONTAINER, "state": state, "health": health,
                       "exit_code": exit_code, "sleeping": sleeping},
@@ -408,8 +408,21 @@ def _status(args: argparse.Namespace) -> int:
                 "reachable": reachable},
         "problems": problems,
     }
+
+
+def _status(args: argparse.Namespace) -> int:
+    snapshot = _status_snapshot()
     if args.json:
         return _status_json(snapshot)
+
+    container = snapshot["container"]
+    state, health = container["state"], container["health"]
+    sleeping, exit_code = container["sleeping"], container["exit_code"]
+    guarded = snapshot["model"]["present"] is None
+    models = snapshot["model"]["files"]
+    proxy = snapshot["proxy_unit"]["state"]
+    reachable = snapshot["url"]["reachable"]
+    problems = snapshot["problems"]
 
     if guarded:
         shown = f"{state} (guard process check)"
