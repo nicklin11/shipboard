@@ -26,7 +26,7 @@ Everything runs locally — no cloud, no audio leaves your machine.
 
 ## Privacy
 
-The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. By default notifications, the journal log and `state.json` show a character count, not the text; set `show_transcript = true` (setup → STT / whisper) to get a 100-character preview there.
+The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. By default notifications and the journal log show a character count, not the text; set `show_transcript = true` (setup → STT / whisper) to get a 100-character preview there. Runtime state never includes transcript previews.
 
 ## How the pieces fit
 
@@ -307,7 +307,8 @@ For a running systemd service use `journalctl --user -u shipboard -f`.
 | `shipboard daemon` (alias `start`) | run the daemon detached (reports if already running) |
 | `shipboard stop` | SIGTERM to all daemon processes |
 | `shipboard restart` | restart via systemd if installed, else respawn detached |
-| `shipboard status` | daemon / STT / keys / wake-word state |
+| `shipboard status` | daemon / STT / keys / configured and actual wake listener state |
+| `shipboard status --verbose` | last audio read, recording trigger, elapsed time, limit and silence progress |
 | `shipboard setup` | numbered CLI dialog (sections: STT, Recording, Send, Keys, Wake words, Platform) |
 | `shipboard tui` (alias `setup-tui`) | full-screen curses setup: `↑/↓` navigate · `Enter` edit · `s` save · `t` test STT · `p` compositor bind snippets · `r` restart daemon · `q` quit |
 | `shipboard config` | interactive TOML editor |
@@ -404,6 +405,16 @@ unreachable). Raw checks: `curl 127.0.0.1:10302/health` for the container and
 **VRAM is still used after idle.** The idle-stop timer fires every minute; the
 container stops after `WHISPER_IDLE_SECONDS` (default 300) with no requests.
 A manually started container always gets a 5-minute grace period first.
+
+**Wake words seem stuck.** Run `shipboard status -v`. Listening requires a
+successful audio read within three seconds. Stale reads can also mean the
+wake thread is busy transcribing. Check the last state before restarting.
+During capture, RMS at or above the threshold resets the quiet timer.
+Both values are normalized to full scale. The `wakeword_silence_level`
+setting (divide by 32768) affects wake, tap and toggle. Wake ignores quiet
+during grace. Speech ends tap/toggle grace early. A gap longer than three
+80 ms frames resets quiet progress. Hold remains release-controlled.
+Unknown means no recent measurement is available for that mode.
 
 **Dictation gets cut mid-speech.** Check `tap_stop_silence` /
 `wakeword_stop_silence` (silence windows) and `max_hold` (absolute cap)

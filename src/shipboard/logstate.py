@@ -6,6 +6,8 @@ import fcntl
 import json
 import os
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -31,16 +33,83 @@ def _log(msg: str) -> None:
         pass
 
 
+_snapshot = {}
+_state_lock = threading.Lock()
+_last_sample = {}
+
+
 def _write_state(**fields: object) -> None:
+    """Merge independent listener and cycle updates in the daemon process."""
+    with _state_lock:
+        if fields.get("state") == "running":
+            _snapshot.clear()
+            _last_sample.clear()
+            _snapshot.update(listener="starting" if WAKEWORD_ENABLED else "disabled",
+                             source=RECORD_TARGET or "default", maximum=MAX_HOLD)
+        if "state" in fields:
+            for key in ("trigger", "started", "meter", "generation"):
+                _snapshot.pop(key, None)
+            _last_sample.pop("meter", None)
+            _snapshot["ts"] = int(time.time())
+        if "listener" in fields:
+            _snapshot.pop("reason", None)
+        if "meter" in fields and fields.pop("gen") != _snapshot.get("generation"):
+            fields.pop("meter")
+            if not fields:
+                return
+        if "read" in fields or "meter" in fields:
+            channel = "read" if "read" in fields else "meter"
+            now = time.monotonic()
+            if now - _last_sample.get(channel, -1) < .5:
+                return
+            _last_sample[channel] = now
+        fields.pop("text", None)  # Even opt-in previews stay out of runtime state.
+        _snapshot.update(fields)
+        try:
+            STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=STATE_PATH.parent,
+                                             delete=False) as tmp:
+                tmp.write(json.dumps(_snapshot))
+            try:
+                os.replace(tmp.name, STATE_PATH)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _current_state(running):
     try:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        data = {"ts": int(time.time())}
-        data.update(fields)
-        tmp = STATE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False))
-        tmp.replace(STATE_PATH)
-    except Exception:
+        data = json.loads(STATE_PATH.read_text())
+        if running and isinstance(data, dict) and data.get("pid") == int(
+                Path(DAEMON_LOCK_PATH).read_text()):
+            return data
+    except (ValueError, OSError):
         pass
+    return {}
+
+
+def _progress(st, now):
+    def fmt(value, suffix="s", digits=2):
+        return f"{value:.{digits}f}{suffix}" if isinstance(value, (int, float)) else "unknown"
+
+    def age(key):
+        value = st.get(key)
+        if isinstance(value, (int, float)) and value <= now:
+            return now - value
+
+    print(f"last read: {fmt(age('read'))} ago")
+    print(f"recording: {st.get('trigger', 'unknown')} | elapsed {fmt(age('started'))}"
+          f" | maximum {fmt(st.get('maximum'))}")
+    meter = st.get("meter") or {}
+    if not isinstance(meter, dict) or now - meter.get("sample", -10) > 2:
+        meter = {}
+    print(f"silence:   grace left {fmt(meter.get('grace'))}"
+          f" | quiet {fmt(meter.get('quiet'))} / {fmt(meter.get('target'))}")
+    print(f"level:     RMS {fmt(meter.get('rms'), '', 5)}"
+          f" | threshold {fmt(meter.get('threshold'), '', 5)}")
+    if meter and meter["rms"] >= meter["threshold"]:
+        print("           At or above threshold, quiet timer reset.")
 
 
 def _daemon_running() -> bool:
@@ -57,8 +126,11 @@ def _daemon_running() -> bool:
         fh.close()
 
 
-def _status_main() -> int:
-    print(f"daemon:    {'running' if _daemon_running() else 'stopped'}")
+def _status_main(verbose=False) -> int:
+    running = _daemon_running()
+    st = _current_state(running)
+    now = time.monotonic()
+    print(f"daemon:    {'running' if running else 'stopped'}")
     print(f"config:    {DEFAULT_CONFIG_PATH}")
     print(f"stt:       {WHISPER_URL}")
     if KEY_BINDINGS:
@@ -77,30 +149,26 @@ def _status_main() -> int:
     print(f"paste:     {PASTE_COMBO} | Enter: {'yes' if SEND_ENTER else 'no'}"
           f" | max_hold {MAX_HOLD}s | min_rec {MIN_RECORDING}s")
     print(f"normalize: {'on' if NORMALIZE else 'off'}")
-    print(f"wakeword:  {'on (sherpa)' if WAKEWORD_ENABLED else 'off'}")
+    listener = st.get("listener", "unknown" if running else "stopped")
+    reason = st.get("reason", "")
+    if listener == "listening" and not 0 <= now - st.get("read", -10) <= 3:
+        listener, reason = "unknown", "audio reads stale"
+    print(f"wakeword:  configured {'on' if WAKEWORD_ENABLED else 'off'} | {listener}"
+          + (f" ({reason})" if reason else ""))
     if WAKEWORD_ENABLED:
         print(f"           {WAKEWORD_KEYWORDS}")
-    if RECORD_TARGET:
-        src = RECORD_TARGET
-    else:
+    src = st.get("source", RECORD_TARGET)
+    if not src or src == "default":
         try:
             out = subprocess.run(["pactl", "get-default-source"],
                                  capture_output=True, text=True, timeout=3)
-            src = f"default ({out.stdout.strip()})"
+            src = f"default ({out.stdout.strip() or 'unknown'})"
         except Exception:
             src = "default (system)"
     print(f"source:    {src}")
-    if STATE_PATH.is_file():
-        try:
-            st = json.loads(STATE_PATH.read_text())
-            when = time.strftime("%H:%M:%S", time.localtime(st.get("ts", 0)))
-            last_state = st.get("state", "?")
-            note = ""
-            if last_state == "running" and not _daemon_running():
-                note = " (daemon stopped)"
-            print(f"last:      {last_state} @ {when}{note}")
-            if st.get("text"):
-                print(f"           {st['text']}")
-        except Exception:
-            pass
+    if st:
+        print(f"last:      {st.get('state', 'unknown')} @ "
+              + time.strftime("%H:%M:%S", time.localtime(st.get("ts", 0))))
+    if verbose:
+        _progress(st, now)
     return 0

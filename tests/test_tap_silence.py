@@ -60,7 +60,7 @@ def make_daemon(mode, gen=0):
     d._rec_mode = mode
     d._rec_gen = gen
     d.finished = []
-    d._finish_record = lambda from_wake=False: (
+    d._finish_record = lambda from_wake=False, generation=None: (
         d.finished.append(time.monotonic()), setattr(d, "recording", False))
     return d
 

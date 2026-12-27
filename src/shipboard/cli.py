@@ -323,7 +323,9 @@ def _retry_main(argv: list[str]) -> int:
 
 def main() -> int:
     if sys.argv[1:2] == ["status"]:
-        return _status_main()
+        parser = argparse.ArgumentParser(prog="shipboard status")
+        parser.add_argument("--verbose", "-v", action="store_true")
+        return _status_main(verbose=parser.parse_args(sys.argv[2:]).verbose)
     if sys.argv[1:2] == ["config"]:
         return _config_main()
     if sys.argv[1:2] == ["setup"]:

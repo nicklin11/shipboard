@@ -30,6 +30,7 @@ from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
 from .stt import _transcribe_copy
+from .silence import SilenceTimer
 from .wake import _WAKE_SILENCE_RMS, _wake_listen
 
 _RESCAN_INTERVAL = 3.0  # seconds between looks for newly (re)attached keyboards
@@ -305,7 +306,9 @@ class _Daemon:
         self._tmp_dir = tmp_dir
         self._rec_key = key
         self._rec_mode = mode
-        _write_state(state="recording")
+        trigger = "wake" if self.wake_rec else "playback" if playback else mode or "key"
+        _write_state(state="recording", trigger=trigger, started=self.rec_t0,
+                     generation=self._rec_gen)
         _log(f"record start key={key!r} mode={mode} -> {wav}")
         label = notify_label or (f"{_key_label(key)}" if key else "key")
         mode_word = mode or "hold"
@@ -337,7 +340,9 @@ class _Daemon:
             self._rec_key = self._rec_mode = None
             self.recording = False
 
-    def _finish_record(self, from_wake: bool = False) -> None:
+    def _finish_record(self, from_wake: bool = False, *, generation=None) -> None:
+        if generation is not None and generation != self._rec_gen:
+            return
         if getattr(self, "_live", None) is not None:
             self._live.stop()
             return
@@ -347,6 +352,9 @@ class _Daemon:
         with self._rec_claim:
             if not self.recording or self.rec_proc is None:
                 return
+            if generation is not None and generation != self._rec_gen:
+                return
+            from_wake = from_wake or getattr(self, "wake_rec", False)
             self.recording = False
             self.wake_rec = False  # the next (key) recording is not wake-controlled
             proc = self.rec_proc
@@ -373,9 +381,11 @@ class _Daemon:
         wav = Path(tmp_dir) / "rec.wav"
         try:
             if duration < MIN_RECORDING:
+                _write_state(state="idle")
                 _notify("shipboard", "Recording too short")
                 return
             if not wav.is_file() or wav.stat().st_size == 0:
+                _write_state(state="error")
                 _notify("shipboard", "Error: empty recording file")
                 return
             if KEEP_AUDIO_DIR is not None:
@@ -414,7 +424,6 @@ class _Daemon:
                         msg += " — recording kept, run `shipboard retry`"
                 _write_state(
                     state="idle" if str(exc) == "Nothing recognized" else "error",
-                    text=msg[:200],
                 )
                 _notify("shipboard", msg)
                 return
@@ -425,13 +434,13 @@ class _Daemon:
                     try:
                         send_keys(enter=BOTH_SEND_ENTER)
                     except Exception as exc:
-                        _write_state(state="error", text=str(exc)[:200])
+                        _write_state(state="error")
                         _notify("shipboard", f"Copied, but not sent: {exc}")
                         return
-                _write_state(state="sent", text=preview)
+                _write_state(state="sent")
                 _notify("shipboard", f"Sent: {preview}")
             else:
-                _write_state(state="copied", text=preview)
+                _write_state(state="copied")
                 _notify("shipboard", f"Copied: {preview}")
         finally:
             try:
@@ -538,7 +547,7 @@ class _Daemon:
     def _tap_silence_watch(self, gen: int | None = None) -> None:
         """Auto-stop a tap/toggle-started recording once speech goes quiet.
 
-        Mirrors the wake listener's silence logic (RMS threshold, grace)
+        Shares the wake listener's timer and RMS threshold
         but with its own pw-cat meter, independent of the wake word engine.
         `gen` pins the watcher to ONE recording: a watcher left over from a
         previous cycle must never stop the next one.
@@ -555,9 +564,8 @@ class _Daemon:
         except OSError as exc:
             _log(f"tap silence: pw-cat failed ({exc}) — auto-stop off")
             return
-        t0 = time.monotonic()
-        silence_since: float | None = None
-        spoke = False
+        timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
+                             _WAKE_SILENCE_RMS, speech_ends_grace=True)
         try:
             while (self.recording and gen == self._rec_gen
                    and self._rec_mode in ("tap", "toggle")):
@@ -566,19 +574,13 @@ class _Daemon:
                     break
                 now = time.monotonic()
                 rms = _rms_s16(raw)
-                if rms >= _WAKE_SILENCE_RMS:
-                    spoke = True
-                    silence_since = None
-                    continue
-                if not spoke and now - t0 < TAP_START_GRACE:
-                    continue  # give the user a beat to start talking
-                if silence_since is None:
-                    silence_since = now
-                elif now - silence_since >= TAP_STOP_SILENCE:
+                stop, meter = timer.feed(now, rms)
+                _write_state(meter=meter, gen=gen)
+                if stop:
                     if (self.recording and gen == self._rec_gen
                             and self._rec_mode in ("tap", "toggle")):
                         _log(f"silence stop: {TAP_STOP_SILENCE:.1f}s quiet — finishing")
-                        self._finish_record()
+                        self._finish_record(generation=gen)
                     break
         finally:
             try:

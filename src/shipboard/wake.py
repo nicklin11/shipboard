@@ -16,7 +16,8 @@ from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
                      WAKEWORD_DEBUG, WAKEWORD_GRACE, WAKEWORD_KEYWORDS,
                      WAKEWORD_SHERPA_SCORE, WAKEWORD_SHERPA_THRESHOLD,
                      WAKEWORD_SILENCE_LEVEL, WAKEWORD_STOP_SILENCE)
-from .logstate import _log
+from .logstate import _log, _write_state
+from .silence import SilenceTimer
 
 _WAKE_MODELS_DIR = Path.home() / ".local/share/shipboard/models"
 _WAKE_VENV = Path.home() / ".local/share/shipboard-venv"
@@ -164,6 +165,19 @@ class _SherpaKws:
 
 def _wake_listen(self, stop_event: threading.Event) -> None:
     """Continuous listener: pw-cat -> detector -> record until silence."""
+    _write_state(listener="starting")
+    try:
+        reason = _listen(self, stop_event)
+    except Exception:
+        reason = "listener crashed, check wake installation"
+    if stop_event.is_set():
+        _write_state(listener="stopped")
+    else:
+        _write_state(listener="failed", reason=reason)
+        _log(f"wakeword: {reason}")
+
+
+def _listen(self, stop_event):
     # onnxruntime's intra-op threads busy-spin when idle (3 sessions =
     # encoder/decoder/joiner = ~3 cores of pure spin). Make them sleep.
     os.environ.setdefault("ORT_DISABLE_SPIN_WAIT", "1")
@@ -174,17 +188,12 @@ def _wake_listen(self, stop_event: threading.Event) -> None:
         import numpy as np
         import sherpa_onnx  # noqa: F401 - check before downloading the model
         if not _ensure_sherpa_model() or not _ensure_sherpa_keywords():
-            _log("wakeword: sherpa model/keywords unavailable — listener off")
-            return
+            return "check wake model and keyword cache"
         detector = _SherpaKws()
-        _log(f"wakeword: listening ({detector.describe()})")
-        _notify("shipboard", f"Wake word on: {detector.describe()}")
-    except ImportError as exc:
-        _log(f"wakeword: {exc} — install shipboard[wake] and restart")
-        return
-    except Exception as exc:
-        _log(f"wakeword: engine init failed: {exc}")
-        return
+    except ImportError:
+        return "install shipboard[wake] and restart"
+    except Exception:
+        return "engine initialization failed, check wake model"
 
     cmd = ["pw-cat", "--record", "--rate", str(RATE), "--channels",
            str(CHANNELS), "--format", "s16", "--raw", "-"]
@@ -193,25 +202,29 @@ def _wake_listen(self, stop_event: threading.Event) -> None:
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL)
-    except OSError as exc:
-        _log(f"wakeword: pw-cat failed: {exc}")
-        return
+    except OSError:
+        return "cannot start pw-cat, check PipeWire tools"
     import atexit
     atexit.register(proc.terminate)
 
     last_trigger = 0.0
-    silence_since: float | None = None
+    timer = None
+    announced = False
     next_level_log = 0.0
     try:
         while not stop_event.is_set():
             raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))  # 80 ms
             if not raw:
-                break
+                return "audio stream ended, check PipeWire source"
             audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             now = time.monotonic()
             rms = float(np.sqrt(np.mean(audio ** 2)))
 
-            # Debug: mic level bar every second (see it "trying to catch").
+            if not announced:
+                _log(f"wakeword: listening ({detector.describe()})")
+                _notify("shipboard", f"Wake word on: {detector.describe()}")
+                announced = True
+
             if WAKEWORD_DEBUG and now >= next_level_log:
                 next_level_log = now + 1.0
                 bar = "▁▂▃▄▅▆▇█"[min(7, int(rms * 40))]
@@ -221,23 +234,19 @@ def _wake_listen(self, stop_event: threading.Event) -> None:
             # or the max-record cap. Silence is ignored during the post-
             # trigger grace period (user needs a beat to start dictating).
             if self.recording and self.wake_rec:
-                in_grace = now - self.rec_t0 < WAKEWORD_GRACE
-                if rms < _WAKE_SILENCE_RMS and not in_grace:
-                    if silence_since is None:
-                        silence_since = now
-                    elif now - silence_since >= WAKEWORD_STOP_SILENCE:
-                        _log("wakeword: silence — finishing recording")
-                        self._finish_record(from_wake=True)
-                        self.wake_rec = False
-                        silence_since = None
-                else:
-                    silence_since = None
-                if now - self.rec_t0 > MAX_HOLD:
-                    _log("wakeword: max record — finishing")
-                    self._finish_record(from_wake=True)
-                    self.wake_rec = False
+                gen = self._rec_gen
+                if timer is None or timer.start != self.rec_t0:
+                    timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
+                                         WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
+                stop, meter = timer.feed(now, rms)
+                _write_state(listener="listening", read=now, meter=meter, gen=gen)
+                if stop or now - timer.start > MAX_HOLD:
+                    reason = "silence" if stop else "max record"
+                    _log(f"wakeword: {reason} — finishing recording")
+                    self._finish_record(from_wake=True, generation=gen)
                 continue
 
+            _write_state(listener="listening", read=now)
             if self.recording or now - last_trigger < WAKEWORD_COOLDOWN:
                 continue
             phrase = detector.feed(audio)
@@ -260,9 +269,9 @@ def _wake_listen(self, stop_event: threading.Event) -> None:
                 # Same order as the key path (_on_pause/_on_scrolllock).
                 self.autosend = action == "record_send" and self.recording
                 _log(f"wakeword: trigger autosend={self.autosend} wake_rec={self.wake_rec}")
-                silence_since = None
+                timer = None
     except (OSError, ValueError):
-        pass
+        return "audio read failed, check PipeWire source"
     finally:
         try:
             proc.terminate()

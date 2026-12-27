@@ -1,0 +1,33 @@
+"""Silence timing for successive 80 ms audio frames."""
+from dataclasses import dataclass
+
+
+@dataclass
+class SilenceTimer:
+    start: float
+    grace: float
+    target: float
+    threshold: float
+    speech_ends_grace: bool = False
+    last: float | None = None
+    quiet_since: float | None = None
+    spoke: bool = False
+
+    def feed(self, now: float, rms: float) -> tuple[bool, dict]:
+        # Allow scheduling jitter, but never credit a stalled input as quiet.
+        if self.last is not None and now - self.last > 0.24:
+            self.quiet_since = None
+        self.last = now
+        loud = rms >= self.threshold
+        self.spoke |= loud
+        remaining = max(0., self.start + self.grace - now)
+        if self.speech_ends_grace and self.spoke:
+            remaining = 0.
+        if loud or remaining:
+            self.quiet_since = None
+        elif self.quiet_since is None:
+            self.quiet_since = now
+        quiet = now - self.quiet_since if self.quiet_since is not None else 0.
+        return self.quiet_since is not None and quiet >= self.target, dict(
+            sample=now, rms=rms, threshold=self.threshold, grace=remaining,
+            quiet=quiet, target=self.target)
