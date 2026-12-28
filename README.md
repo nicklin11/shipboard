@@ -455,3 +455,50 @@ against how long you actually pause.
 ## License
 
 MIT
+
+### Experimental microphone preprocessing (#58)
+
+Opt in on Linux with PipeWire/WirePlumber and the WebRTC SPA AEC plugin
+(Arch: check that `pw-cli`, `pw-dump`, `pw-record`, `pw-cat`, `setpriv`
+and `libspa-aec-webrtc.so` are installed). No EasyEffects or GPU is required.
+Install the optional `vad` extra if testing speech-based endpointing.
+
+```toml
+audio_aec = true
+aec_playback_target = ""  # default output on daemon start
+endpoint_vad = false    # first compare AEC alone, then set true
+record_target = "default" # or select the physical microphone by node.name
+```
+
+AEC uses a temporary PipeWire client-local echo-cancel module in monitor
+mode. It does not set a default device or create a new playback sink. The
+microphone and reference output are pinned when the daemon starts; restart
+after changing either device. Turn off EasyEffects on that microphone or
+choose the physical source explicitly to avoid double processing. Audio
+played on other outputs is not part of the selected reference.
+
+For this initial experiment AEC is supported in wake-enabled daemon mode
+and one-shot recording mode (`--seconds`), not keyboard-only daemon mode:
+we intentionally avoid changing the always-open microphone policy. Hold,
+tap, toggle and wake dictation in the wake-enabled daemon target the same
+processed source. Playback transcription and existing-file transcription
+are unchanged. The optional endpoint VAD works independently of AEC and
+requires mono PCM at 8/16/32/48 kHz; use the existing 16 kHz configuration for
+wake-word recognition. No additional model download is needed for VAD.
+
+**Manual validation before merging:** stop the installed daemon when idle,
+run the experimental checkout in the foreground with automatic sending
+disabled, and inspect `shipboard status -v` in another terminal. Verify the
+temporary Shipboard AEC node, its microphone and reference links with
+`wpctl status` and `pw-link -l`. Node presence is not proof of effective echo
+cancellation. Compare raw, AEC-only and AEC+VAD with the same playback and
+microphone volume: playback-only (including recorded wake words), speaking
+wake words, quiet speech during music and trailing silence. Count false
+and missed triggers and measure time from end of speech to stop. Confirm
+actual dictation is clean, wake and tap/toggle stop, and hold remains
+release-controlled. Verify switching devices then restarting, and that
+the temporary nodes disappear after Ctrl+C. The hard duration limit is
+unchanged. If the filter cannot start, the experimental run fails rather
+than intentionally capturing raw audio. Disconnects or unexpected routing
+can still degrade cancellation; restart and inspect links. Disable both
+options and restart to restore the previous pipeline.

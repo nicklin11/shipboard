@@ -13,12 +13,12 @@ class SilenceTimer:
     quiet_since: float | None = None
     spoke: bool = False
 
-    def feed(self, now: float, rms: float) -> tuple[bool, dict]:
+    def feed(self, now: float, rms: float, speech: bool | None = None) -> tuple[bool, dict]:
         # Allow scheduling jitter, but never credit a stalled input as quiet.
         if self.last is not None and now - self.last > 0.24:
             self.quiet_since = None
         self.last = now
-        loud = rms >= self.threshold
+        loud = rms >= self.threshold if speech is None else speech
         self.spoke |= loud
         remaining = max(0., self.start + self.grace - now)
         if self.speech_ends_grace and self.spoke:
@@ -30,4 +30,5 @@ class SilenceTimer:
         quiet = now - self.quiet_since if self.quiet_since is not None else 0.
         return self.quiet_since is not None and quiet >= self.target, dict(
             sample=now, rms=rms, threshold=self.threshold, grace=remaining,
-            quiet=quiet, target=self.target)
+            quiet=quiet, target=self.target,
+            **({"speech": speech} if speech is not None else {}))

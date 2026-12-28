@@ -77,6 +77,9 @@ prompt = ""
 #   record_target = "default"
 #   record_target = "alsa_input.pci-0000_00_1f.3.analog-stereo"
 record_target = "default"
+audio_aec = false       # experimental PipeWire echo cancellation
+aec_playback_target = "" # empty = default output
+endpoint_vad = false    # optional WebRTC VAD (shipboard[vad])
 
 # Wake word listener (sherpa-onnx KWS).
 wakeword_enabled = false
@@ -312,6 +315,9 @@ KEEP_AUDIO_DIR = Path(_keep_audio_dir).expanduser() if _keep_audio_dir else None
 RECORD_TARGET = _cfg("record_target", "SHIPBOARD_RECORD_TARGET", "")
 if RECORD_TARGET.lower() in ("default", "auto", "system"):
     RECORD_TARGET = ""
+AUDIO_AEC = _cfg("audio_aec", "SHIPBOARD_AUDIO_AEC", False, _as_bool)
+AEC_PLAYBACK_TARGET = _cfg("aec_playback_target", "SHIPBOARD_AEC_PLAYBACK_TARGET", "")
+ENDPOINT_VAD = _cfg("endpoint_vad", "SHIPBOARD_ENDPOINT_VAD", False, _as_bool)
 
 
 # --------------------------------------------------------------------------
@@ -405,6 +411,12 @@ _SETUP_SECTIONS = [
         ("record_target", "Mic source",
          "Recording source; default = the system default source",
          str, 'device name or "default"'),
+        ("audio_aec", "Echo cancellation (experimental)",
+         "PipeWire WebRTC AEC for microphone capture", bool, "y / n"),
+        ("aec_playback_target", "AEC playback output",
+         "Empty = default output; otherwise PipeWire sink name", str, "sink name"),
+        ("endpoint_vad", "Speech endpointing (experimental)",
+         "WebRTC VAD instead of RMS for automatic stop", bool, "y / n"),
         ("record_rate", "Sample rate",
          "Sample rate for pw-record and the wake listener", int, "Hz, e.g. 16000"),
         ("record_channels", "Channels",
@@ -470,6 +482,9 @@ def _field_defaults() -> dict:
         "whisper_language": "auto",
         "live_language": "auto",
         "record_target": "default",
+        "audio_aec": False,
+        "aec_playback_target": "",
+        "endpoint_vad": False,
         "record_rate": 16000,
         "record_channels": 1,
         "paste_combo": "ctrl+shift+v",

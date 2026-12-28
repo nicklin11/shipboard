@@ -108,7 +108,9 @@ def _progress(st, now):
           f" | quiet {fmt(meter.get('quiet'))} / {fmt(meter.get('target'))}")
     print(f"level:     RMS {fmt(meter.get('rms'), '', 5)}"
           f" | threshold {fmt(meter.get('threshold'), '', 5)}")
-    if meter and meter["rms"] >= meter["threshold"]:
+    if "speech" in meter:
+        print(f"           VAD: {'speech' if meter['speech'] else 'non-speech'} (RMS for reference only)")
+    elif meter and meter["rms"] >= meter["threshold"]:
         print("           At or above threshold, quiet timer reset.")
 
 
