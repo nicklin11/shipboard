@@ -48,10 +48,4 @@ with env, patch.object(ns.config, "NOISE_SUPPRESSION", True), \
         else:
             raise AssertionError("bad NS level accepted")
 
-from shipboard.silence import wake_noise_gate
-
-assert wake_noise_gate([.02] * 39, .06) == 0
-assert wake_noise_gate([.02] * 50 + [.9] * 15, .06) == .025
-assert wake_noise_gate([.2] * 65, .06) == .06
-
 print("noise checks passed")

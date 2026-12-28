@@ -32,11 +32,3 @@ class SilenceTimer:
             sample=now, rms=rms, threshold=self.threshold, grace=remaining,
             quiet=quiet, target=self.target,
             **({"speech": speech} if speech is not None else {}))
-
-
-def wake_noise_gate(levels, ceiling):
-    """Estimate background from idle 80 ms reads, excluding the last 1.2 s."""
-    background = sorted(list(levels)[:-15])
-    if len(background) < 25:
-        return 0.0  # Insufficient history, use VAD alone.
-    return min(ceiling, 1.25 * background[int(len(background) * .9)])
