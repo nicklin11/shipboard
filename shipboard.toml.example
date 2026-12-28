@@ -45,6 +45,9 @@ normalize = true
 # Record source for pw-record. "default" (or empty) = system default source
 # (e.g. the EasyEffects chain); a device name pins recording to it.
 # record_target = "default"
+audio_aec = false
+aec_playback_target = ""
+endpoint_vad = false
 # record_target = "alsa_input.pci-0000_00_1f.3.analog-stereo"
 
 # Wake word listener (sherpa-onnx KWS by default; venv at

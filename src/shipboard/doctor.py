@@ -193,6 +193,17 @@ def _checks():
     yield _dependencies("wake", (*shared, "sentencepiece", "pypinyin"), config.WAKEWORD_ENABLED)
     if config.WAKEWORD_ENABLED:
         yield from _wake_assets()
+    if config.ENDPOINT_VAD:
+        yield _dependencies("vad", ("webrtcvad",), True)
+        if config.CHANNELS != 1 or config.RATE not in (8000, 16000, 32000, 48000):
+            yield "missing", "VAD requires mono at 8, 16, 32 or 48 kHz"
+    if config.AUDIO_AEC:
+        if not config.WAKEWORD_ENABLED:
+            yield "missing", "AEC daemon experiment requires wake enabled"
+        for tool in ("pw-cli", "pw-dump", "pw-record", "pw-cat", "setpriv"):
+            if not shutil.which(tool):
+                yield "missing", f"AEC requires {tool}"
+        yield "ok", "AEC configured (actual filter and routing require a running daemon)"
     playback = live or "playback" in actions
     meter = config.TAP_STOP_SILENCE > 0 and any(
         (b.get("toggle") or b.get("tap")) in ("record", "record_send")

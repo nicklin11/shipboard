@@ -22,6 +22,7 @@ from .config import (DAEMON_LOCK_PATH, LOCK_PATH, SCROLL_SEND_ENTER,
 from .daemon import _Daemon, run_record_cycle
 from .failed import list_failed
 from .locks import open_lock
+from .preprocessing import session as audio_session
 from .logstate import STATE_PATH, _daemon_running, _status_main
 from .setup_tui import _config_main, _setup_main, _tui_main
 from .stt import (segments_to_timestamped_text, transcribe, transcribe_segments)
@@ -218,13 +219,18 @@ def _daemon_main() -> int:
 
     signal.signal(signal.SIGTERM, _terminate)
     try:
-        daemon.run()
+        with audio_session(daemon=True):
+            try:
+                daemon.run()
+            finally:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                daemon.shutdown()
+    except RuntimeError as exc:
+        print(f"shipboard: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         pass
     finally:
-        # Ignore further signals so a second SIGTERM can't abort the cleanup.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        daemon.shutdown()
         lock_fh.close()
     return 0
 
@@ -516,7 +522,12 @@ def main() -> int:
                     copy_to_clipboard(text)
                     _notify("shipboard", f"Copied: {text[:100]}")
                 return 0
-            return run_record_cycle(autosend=False, seconds=args.seconds)
+            try:
+                with audio_session():
+                    return run_record_cycle(autosend=False, seconds=args.seconds)
+            except RuntimeError as exc:
+                print(f"shipboard: {exc}", file=sys.stderr)
+                return 1
         finally:
             lock_fh.close()
 

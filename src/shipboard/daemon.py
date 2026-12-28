@@ -34,6 +34,7 @@ from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
 from .stt import ClipboardError, _transcribe_copy
 from .silence import SilenceTimer
+from .preprocessing import target_args, new_vad, active_target
 from .wake import _WAKE_SILENCE_RMS, _wake_listen
 
 _RESCAN_INTERVAL = 3.0  # seconds between looks for newly (re)attached keyboards
@@ -601,8 +602,11 @@ class _Daemon:
             gen = self._rec_gen
         cmd = ["pw-cat", "--record", "--rate", str(RATE), "--channels",
                str(CHANNELS), "--format", "s16", "--raw", "-"]
-        if RECORD_TARGET:
-            cmd += ["--target", RECORD_TARGET]
+        try:
+            cmd += target_args(RECORD_TARGET)
+        except RuntimeError as exc:
+            _log(str(exc))
+            return
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
@@ -612,6 +616,7 @@ class _Daemon:
         timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
                              _WAKE_SILENCE_RMS, speech_ends_grace=True)
         try:
+            vad = new_vad()
             while (self.recording and gen == self._rec_gen
                    and self._rec_mode in ("tap", "toggle")):
                 raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))
@@ -619,7 +624,11 @@ class _Daemon:
                     break
                 now = time.monotonic()
                 rms = _rms_s16(raw)
-                stop, meter = timer.feed(now, rms)
+                if vad is not None and len(raw) != vad.size * 4:
+                    _log("tap silence: incomplete VAD frame — auto-stop off")
+                    break
+                speech = vad.speech(raw) if vad is not None else None
+                stop, meter = timer.feed(now, rms, speech)
                 _write_state(meter=meter, gen=gen)
                 if stop:
                     if (self.recording and gen == self._rec_gen
@@ -758,7 +767,9 @@ class _Daemon:
     def run(self) -> None:
         import evdev
 
-        _write_state(state="running", pid=os.getpid())
+        source = active_target()
+        _write_state(state="running", pid=os.getpid(),
+                     **({"source": f"AEC source (node serial {source})"} if source else {}))
         if WAKEWORD_ENABLED:
             threading.Thread(
                 target=_wake_listen, args=(self, self._stop_event), daemon=True
