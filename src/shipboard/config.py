@@ -312,6 +312,7 @@ KEEP_AUDIO_DIR = Path(_keep_audio_dir).expanduser() if _keep_audio_dir else None
 RECORD_TARGET = _cfg("record_target", "SHIPBOARD_RECORD_TARGET", "")
 if RECORD_TARGET.lower() in ("default", "auto", "system"):
     RECORD_TARGET = ""
+ENDPOINT_VAD = _cfg("endpoint_vad", "SHIPBOARD_ENDPOINT_VAD", False, _as_bool)
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +347,8 @@ _SETUP_SECTIONS = [
         ("tap_stop_silence", "Tap stop silence",
          "Tap/toggle-started recording auto-stops after this much silence",
          float, "seconds, 0 disables"),
+        ("endpoint_vad", "Speech endpointing (VAD)",
+         "WebRTC VAD instead of RMS for automatic stop", bool, "y / n"),
     )),
     (SECTION_STT, (
         ("whisper_url", "STT server URL",
@@ -486,6 +489,7 @@ def _field_defaults() -> dict:
         "wakeword_grace": 3.0,
         "wakeword_stop_silence": 1.5,
         "tap_stop_silence": 1.5,
+        "endpoint_vad": False,
         "wakeword_action": "record",
         "wakeword_silence_level": 500.0,
         "wakeword_sherpa_score": 1.0,

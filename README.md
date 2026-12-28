@@ -255,6 +255,16 @@ Rules: 1–3 bindings, one action set per key, no overlapping keys.
 
 ## Wake words
 
+If Right Alt is bound to `record` or `record_send`, press it during a
+wake-word recording to finish immediately. The wake phrase still determines
+whether Shipboard copies or sends the result. Releasing Alt does not start
+another recording.
+
+``endpoint_vad = true`` (install the ``vad`` extra) classifies silence by
+WebRTC speech detection instead of RMS level for wake and tap/toggle
+auto-stop. The recorded audio is unchanged; AEC remains experimental and
+is not part of this setting.
+
 Optional hands-free trigger: a sherpa-onnx KWS listener starts recording when
 it hears a phrase. Configured in `shipboard setup` (Wake words section) or
 directly in the TOML:

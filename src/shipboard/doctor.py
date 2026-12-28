@@ -191,6 +191,10 @@ def _checks():
     shared = ("numpy", "sherpa_onnx")
     yield _dependencies("live", shared, live)
     yield _dependencies("wake", (*shared, "sentencepiece", "pypinyin"), config.WAKEWORD_ENABLED)
+    if config.ENDPOINT_VAD:
+        yield _dependencies("vad", ("webrtcvad",), True)
+        if config.CHANNELS != 1 or config.RATE not in (8000, 16000, 32000, 48000):
+            yield "missing", "VAD requires mono at 8, 16, 32 or 48 kHz"
     if config.WAKEWORD_ENABLED:
         yield from _wake_assets()
     playback = live or "playback" in actions
