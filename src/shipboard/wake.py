@@ -262,21 +262,25 @@ def _listen(self, stop_event):
             # trigger grace period (user needs a beat to start dictating).
             gen = self._rec_gen
             if self.recording and self.wake_rec:
-                if timer is None or timer.start != self.rec_t0:
-                    timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
-                                         WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
-                    vad = new_vad()
-                if vad is not None and len(raw) != vad.size * 4:
-                    return "incomplete VAD frame, check PipeWire source and restart"
-                speech = vad.speech(raw) if vad is not None else None
-                if speech is not None and gate:
-                    speech = speech and rms >= gate
-                    timer.threshold = gate
-                stop, meter = timer.feed(now, rms, speech)
-                _write_state(listener="listening", read=now, meter=meter, gen=gen)
-                if stop or now - timer.start > MAX_HOLD:
-                    self._finish_record(generation=gen,
-                                        reason="silence" if stop else "max_hold")
+                # wakeword_stop_silence=0 disables auto-stop: the recording
+                # ends by key press (wake_key) or the MAX_HOLD cap below.
+                if WAKEWORD_STOP_SILENCE > 0:
+                    if timer is None or timer.start != self.rec_t0:
+                        timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
+                                             WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
+                        vad = new_vad()
+                    if vad is not None and len(raw) != vad.size * 4:
+                        return "incomplete VAD frame, check PipeWire source and restart"
+                    speech = vad.speech(raw) if vad is not None else None
+                    if speech is not None and gate:
+                        speech = speech and rms >= gate
+                        timer.threshold = gate
+                    stop, meter = timer.feed(now, rms, speech)
+                    _write_state(listener="listening", read=now, meter=meter, gen=gen)
+                    if stop:
+                        self._finish_record(generation=gen, reason="silence")
+                if now - self.rec_t0 > MAX_HOLD:
+                    self._finish_record(generation=gen, reason="max_hold")
                 continue
 
             _write_state(listener="listening", read=now)

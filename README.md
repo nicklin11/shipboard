@@ -265,7 +265,9 @@ silence metering and the WAV sent to Whisper) through a small native helper
 built from the shipped ``apm_filter.cpp`` on first use. It applies the same
 WebRTC AudioProcessing noise suppression Chromium uses for ``getUserMedia``
 (noise suppression + high-pass; AEC/AGC stay off — see PR #59 for why a render
-reference is unsafe with bridged phone microphones). The helper needs a C++
+reference is unsafe with bridged phone microphones). ``wakeword_stop_silence = 0`` disables wake-recording
+auto-stop entirely (finish with Right Alt or the ``max_hold`` cap) for users
+who prefer manual stopping over automatic endpointing. The helper needs a C++
 compiler and ``webrtc-audio-processing-2`` headers once; no browser or
 EasyEffects involvement, and no PipeWire routing changes.
 
