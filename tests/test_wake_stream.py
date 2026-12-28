@@ -70,6 +70,12 @@ with (patch.object(wake, "WAKEWORD_GRACE", 0),
 daemon._finish_record.assert_called_once_with(generation=3, reason="silence")
 
 
+# wakeword_stop_silence=0 disables auto-stop (Alt / max_hold still finish it).
+with patch.object(wake, "WAKEWORD_STOP_SILENCE", 0):
+    daemon, _, _ = listen([frame, frame, b""], times=[101, 101.15], recording=True)
+daemon._finish_record.assert_not_called()
+
+
 def shutdown(_):
     stop.set()
     raise OSError("private")

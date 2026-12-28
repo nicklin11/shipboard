@@ -313,6 +313,8 @@ RECORD_TARGET = _cfg("record_target", "SHIPBOARD_RECORD_TARGET", "")
 if RECORD_TARGET.lower() in ("default", "auto", "system"):
     RECORD_TARGET = ""
 ENDPOINT_VAD = _cfg("endpoint_vad", "SHIPBOARD_ENDPOINT_VAD", False, _as_bool)
+NOISE_SUPPRESSION = _cfg("noise_suppression", "SHIPBOARD_NOISE_SUPPRESSION", False, _as_bool)
+NS_LEVEL = _cfg("noise_suppression_level", "SHIPBOARD_NS_LEVEL", "low", str).strip().lower()
 
 
 # --------------------------------------------------------------------------
@@ -349,6 +351,10 @@ _SETUP_SECTIONS = [
          float, "seconds, 0 disables"),
         ("endpoint_vad", "Speech endpointing (VAD)",
          "WebRTC VAD instead of RMS for automatic stop", bool, "y / n"),
+        ("noise_suppression", "Noise suppression (WebRTC APM)",
+         "Native APM helper denoises every capture path", bool, "y / n"),
+        ("noise_suppression_level", "NS level",
+         "low | moderate | high | veryhigh (high can muffle speech)", str, "low"),
     )),
     (SECTION_STT, (
         ("whisper_url", "STT server URL",
@@ -490,6 +496,8 @@ def _field_defaults() -> dict:
         "wakeword_stop_silence": 1.5,
         "tap_stop_silence": 1.5,
         "endpoint_vad": False,
+        "noise_suppression": False,
+        "noise_suppression_level": "low",
         "wakeword_action": "record",
         "wakeword_silence_level": 500.0,
         "wakeword_sherpa_score": 1.0,

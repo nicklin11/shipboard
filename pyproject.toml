@@ -33,6 +33,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 shipboard = [
     "ort-nospin.config",
+    "apm_filter.cpp",
     "assets/docker-compose.yml",
     "assets/scripts/*",
     "assets/systemd/*",
