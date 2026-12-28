@@ -48,6 +48,10 @@ normalize = true
 # record_target = "alsa_input.pci-0000_00_1f.3.analog-stereo"
 # WebRTC VAD for speech-based auto-stop (install shipboard[vad]); RMS otherwise.
 # endpoint_vad = false
+# Native WebRTC APM noise suppression on every capture path (helper builds
+# itself on first use; needs g++ + webrtc-audio-processing-2 headers).
+# noise_suppression = false
+# noise_suppression_level = "low"
 
 # Wake word listener (sherpa-onnx KWS by default; venv at
 # ~/.local/share/shipboard-venv, model auto-downloads on first run).

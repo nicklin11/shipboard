@@ -19,6 +19,7 @@ from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
 from .logstate import _log, _write_state
 from .silence import SilenceTimer
 from .vad import new_vad
+from .ns import open_stream
 
 _WAKE_MODELS_DIR = Path.home() / ".local/share/shipboard/models"
 _WAKE_VENV = Path.home() / ".local/share/shipboard-venv"
@@ -207,8 +208,9 @@ def _listen(self, stop_event):
     if RECORD_TARGET:
         cmd += ["--target", RECORD_TARGET]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)
+        proc = open_stream(cmd)
+    except RuntimeError as exc:
+        return str(exc)
     except OSError:
         return "cannot start pw-cat, check PipeWire tools"
     import atexit

@@ -191,6 +191,14 @@ def _checks():
     shared = ("numpy", "sherpa_onnx")
     yield _dependencies("live", shared, live)
     yield _dependencies("wake", (*shared, "sentencepiece", "pypinyin"), config.WAKEWORD_ENABLED)
+    if config.NOISE_SUPPRESSION:
+        from . import ns as _ns
+        if _ns.helper_binary().is_file():
+            yield "ok", "APM noise-suppression helper (built)"
+        elif shutil.which("g++"):
+            yield "ok", "APM NS helper builds on first use (needs g++)"
+        else:
+            yield "missing", "APM NS helper missing — install g++ and webrtc-audio-processing-2"
     if config.ENDPOINT_VAD:
         yield _dependencies("vad", ("webrtcvad",), True)
         if config.CHANNELS != 1 or config.RATE not in (8000, 16000, 32000, 48000):

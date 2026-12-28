@@ -35,6 +35,7 @@ from .logstate import _log, _write_state
 from .stt import ClipboardError, _transcribe_copy
 from .silence import SilenceTimer
 from .vad import new_vad
+from . import ns as _ns
 from .wake import _WAKE_SILENCE_RMS, _wake_listen
 
 _RESCAN_INTERVAL = 3.0  # seconds between looks for newly (re)attached keyboards
@@ -605,9 +606,8 @@ class _Daemon:
         if RECORD_TARGET:
             cmd += ["--target", RECORD_TARGET]
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
-        except OSError as exc:
+            proc = _ns.open_stream(cmd)
+        except (OSError, RuntimeError) as exc:
             _log(f"tap silence: pw-cat failed ({exc}) — auto-stop off")
             return
         timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
