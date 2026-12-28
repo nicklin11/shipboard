@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
                      WAKEWORD_SHERPA_SCORE, WAKEWORD_SHERPA_THRESHOLD,
                      WAKEWORD_SILENCE_LEVEL, WAKEWORD_STOP_SILENCE)
 from .logstate import _log, _write_state
-from .silence import SilenceTimer
+from .silence import SilenceTimer, wake_noise_gate
 from .vad import new_vad
 from .ns import open_stream
 
@@ -216,6 +217,11 @@ def _listen(self, stop_event):
     import atexit
     atexit.register(proc.terminate)
 
+    # Opt-in experiment: adapt the endpointing gate to the background level
+    # measured on idle reads just before the trigger (on the NS-processed
+    # stream when that is enabled). Off by default; see PR #61.
+    levels = deque(maxlen=65) if os.getenv("SHIPBOARD_ADAPTIVE_WAKE") == "1" else None
+    gate = 0.0
     last_trigger = 0.0
     timer = None
     vad = None
@@ -263,6 +269,9 @@ def _listen(self, stop_event):
                 if vad is not None and len(raw) != vad.size * 4:
                     return "incomplete VAD frame, check PipeWire source and restart"
                 speech = vad.speech(raw) if vad is not None else None
+                if speech is not None and gate:
+                    speech = speech and rms >= gate
+                    timer.threshold = gate
                 stop, meter = timer.feed(now, rms, speech)
                 _write_state(listener="listening", read=now, meter=meter, gen=gen)
                 if stop or now - timer.start > MAX_HOLD:
@@ -273,6 +282,8 @@ def _listen(self, stop_event):
             _write_state(listener="listening", read=now)
             if self.recording or now - last_trigger < WAKEWORD_COOLDOWN:
                 continue
+            if levels is not None:
+                levels.append(rms)
             phrase = detector.feed(audio)
             if phrase:
                 last_trigger = now
@@ -283,6 +294,11 @@ def _listen(self, stop_event):
                     self._inject_q.put((SCROLL_SEND_ENTER, None))
                     continue
                 _notify("shipboard", f"Wake word detected: {phrase}")
+                if levels is not None:
+                    gate = wake_noise_gate(levels, _WAKE_SILENCE_RMS)
+                    levels.clear()
+                    if WAKEWORD_DEBUG:
+                        _log(f"wakeword: adaptive RMS gate {gate:.5f}")
                 self._start_record(wake=True, autosend=action == "record_send")
                 timer = None
     finally:
