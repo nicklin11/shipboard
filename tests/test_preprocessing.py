@@ -64,6 +64,15 @@ with (patch.object(prep.config, "AUDIO_AEC", True),
             assert record.call_args.args[0][:1] == ["pw-record"]
             assert "44" in record.call_args.args[0]
             assert "mic" not in record.call_args.args[0]
+        # A lost reference can destroy the source while pw-cli keeps running.
+        for serial in (None, "45"):
+            with patch.object(prep, "_find_source", return_value=serial):
+                try:
+                    prep.active_target()
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("stale or replaced AEC source accepted")
         proc.poll.return_value = 1
         try:
             prep.target_args("mic")

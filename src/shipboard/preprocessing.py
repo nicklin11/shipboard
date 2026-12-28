@@ -133,7 +133,7 @@ def session(*, daemon=False):
         while proc.poll() is None and time.monotonic() < deadline:
             serial = _find_source(name, _graph())
             if serial:
-                _active = (proc, serial)
+                _active = (proc, serial, name)
                 break
             time.sleep(.1)
         if _active is None:
@@ -147,9 +147,13 @@ def session(*, daemon=False):
 def active_target():
     if not config.AUDIO_AEC:
         return None
-    if _active is None or _active[0].poll() is not None:
+    # pw-cli can outlive its module after a pinned device disappears.
+    # Check once per new capture, never in the per-frame audio loop.
+    active = _active
+    if (active is None or active[0].poll() is not None
+            or _find_source(active[2], _graph()) != active[1]):
         raise RuntimeError("AEC: processed source unavailable; restart Shipboard")
-    return _active[1]
+    return active[1]
 
 
 def target_args(raw_target):
