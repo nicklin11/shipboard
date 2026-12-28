@@ -34,6 +34,7 @@ from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
 from .stt import ClipboardError, _transcribe_copy
 from .silence import SilenceTimer
+from .vad import new_vad
 from .wake import _WAKE_SILENCE_RMS, _wake_listen
 
 _RESCAN_INTERVAL = 3.0  # seconds between looks for newly (re)attached keyboards
@@ -612,6 +613,11 @@ class _Daemon:
         timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
                              _WAKE_SILENCE_RMS, speech_ends_grace=True)
         try:
+            try:
+                vad = new_vad()
+            except RuntimeError as exc:
+                _log(f"tap silence: {exc} — auto-stop off")
+                return
             while (self.recording and gen == self._rec_gen
                    and self._rec_mode in ("tap", "toggle")):
                 raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))
@@ -619,7 +625,11 @@ class _Daemon:
                     break
                 now = time.monotonic()
                 rms = _rms_s16(raw)
-                stop, meter = timer.feed(now, rms)
+                if vad is not None and len(raw) != vad.size * 4:
+                    _log("tap silence: incomplete VAD frame — auto-stop off")
+                    break
+                speech = vad.speech(raw) if vad is not None else None
+                stop, meter = timer.feed(now, rms, speech)
                 _write_state(meter=meter, gen=gen)
                 if stop:
                     if (self.recording and gen == self._rec_gen
@@ -670,6 +680,15 @@ class _Daemon:
         tap = bind.get("tap", "") or ""
         hold = bind.get("hold", "") or ""
         toggle = bind.get("toggle", "") or ""
+        # Consume the release too, so stopping cannot start a second recording.
+        if ((key or "").lower() == "rightalt"
+                and any(action in ("record", "record_send") for action in (toggle or tap, hold))
+                and getattr(self, "wake_rec", False)):
+            generation = self._rec_gen
+            self._ignored_down.add(code)
+            self._key_down.pop(code, None)
+            self._finish_record(generation=generation, reason="wake_key")
+            return
         thr = float(bind.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
         # toggle overrides tap
         if toggle:

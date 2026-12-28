@@ -18,6 +18,7 @@ from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
                      WAKEWORD_SILENCE_LEVEL, WAKEWORD_STOP_SILENCE)
 from .logstate import _log, _write_state
 from .silence import SilenceTimer
+from .vad import new_vad
 
 _WAKE_MODELS_DIR = Path.home() / ".local/share/shipboard/models"
 _WAKE_VENV = Path.home() / ".local/share/shipboard-venv"
@@ -215,6 +216,7 @@ def _listen(self, stop_event):
 
     last_trigger = 0.0
     timer = None
+    vad = None
     announced = False
     next_level_log = 0.0
     try:
@@ -255,7 +257,11 @@ def _listen(self, stop_event):
                 if timer is None or timer.start != self.rec_t0:
                     timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
                                          WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
-                stop, meter = timer.feed(now, rms)
+                    vad = new_vad()
+                if vad is not None and len(raw) != vad.size * 4:
+                    return "incomplete VAD frame, check PipeWire source and restart"
+                speech = vad.speech(raw) if vad is not None else None
+                stop, meter = timer.feed(now, rms, speech)
                 _write_state(listener="listening", read=now, meter=meter, gen=gen)
                 if stop or now - timer.start > MAX_HOLD:
                     self._finish_record(generation=gen,

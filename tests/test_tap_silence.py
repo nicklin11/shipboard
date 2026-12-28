@@ -126,3 +126,29 @@ if fails:
         print(" -", f)
     sys.exit(1)
 print("OK: silence auto-stop for tap/toggle + stale-gen guard (6 scenarios)")
+
+# A wake stop must not turn into a second recording on release.
+from unittest.mock import Mock
+
+def check_wake_stop():
+    d = object.__new__(sbd._Daemon)
+    d._code_to_bind = {100: dict(key="rightalt", toggle="record", hold="record_send")}
+    d._key_down = {100: 1.0}
+    d._ignored_down = set()
+    d._pending_hold = {}
+    d.recording = d.wake_rec = True
+    d._rec_gen = 7
+    d._finish_record = Mock()
+    d._on_key_press(100)
+    d._finish_record.assert_called_once_with(generation=7, reason="wake_key")
+    assert not d._note_release(100, 2.0)
+    assert not d._key_down and not d._pending_hold
+
+    d._rec_key = None
+    d._rec_mode = None
+    d._code_to_bind[100]["key"] = "rightshift"
+    d._on_key_press(100)
+    assert d._finish_record.call_count == 1
+
+
+check_wake_stop()
