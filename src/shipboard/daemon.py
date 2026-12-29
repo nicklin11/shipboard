@@ -948,7 +948,14 @@ class _Daemon:
             if not tap:
                 continue
             try:
-                if tap == "paste" or not self.view.recording:
+                # During a Right Alt copy toggle, the stop gesture owns the
+                # tap even inside stop_guard. Never paste the old clipboard.
+                if (tap == "paste" and bind["key"].lower() == "rightalt"
+                        and bind.get("double_tap") == "record" and self.view.recording
+                        and self.view.key == bind["key"] and self.view.mode == "toggle"):
+                    if not self._stop_blocked():
+                        self._finish_record(generation=pending.generation, reason="tap")
+                elif tap == "paste" or not self.view.recording:
                     self._do_action(tap, bind["key"], "tap")
                 elif (self.view.key == bind["key"] and self.view.mode == "tap"
                       and not self._stop_blocked()):

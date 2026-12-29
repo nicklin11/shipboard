@@ -245,8 +245,8 @@ Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
 clipboard (+Enter per `send_enter`).
 
-**Right Alt example: tap pastes, hold records until release, double-tap
-toggles recording.**
+**Right Alt example: tap to paste while idle, hold to record until release,
+double-tap to start recording and tap once to stop.**
 
 ```toml
 [[key_bind]]
@@ -268,7 +268,11 @@ With `double_tap` set, the first short tap is deferred only for
 recognized. A second press before the window expires commits the double tap
 immediately; the double-tap action runs with the same press-start/press-stop
 (`toggle`) semantics as `toggle`, so `double_tap = "record"` starts recording
-on the first double tap and stops it on the next without autosend. A recognized
+on the first double tap and stops it on the next without autosend.
+With the Right Alt combination above (`tap = "paste"`, `double_tap = "record"`),
+a single tap during that recording also stops it when the double-tap window
+expires. It never pastes, even if the stop guard blocks the stop. The result
+goes to the clipboard. A recognized
 double tap suppresses both the single-tap and hold actions for that gesture,
 including when the second press is held. A press at or after the deadline is a
 new gesture: the single tap runs first and the later press behaves normally

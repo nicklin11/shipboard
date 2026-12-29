@@ -163,6 +163,34 @@ class DoubleTapTests(unittest.TestCase):
             d._expire_pending_taps(3.60)
             send.assert_not_called()
 
+    def test_rightalt_single_tap_stops_copy_toggle_without_paste(self):
+        d = make_daemon(parse_bind(hold="realtime_send"))
+        d.view = daemon.CaptureView(7, "recording", "key", 1., "rightalt", "toggle")
+        d._finish_record = Mock()
+        d._do_action = Mock()
+        with patch.object(daemon, "STOP_GUARD", .6):
+            self.tap(d, 1.1)
+            self.clock.now = 1.4
+            d._expire_pending_taps(self.clock.now)
+            d._finish_record.assert_not_called()
+            self.tap(d, 2.)
+            self.clock.now = 2.3
+            d._expire_pending_taps(self.clock.now)
+            d._expire_pending_taps(3.)
+        d._finish_record.assert_called_once_with(generation=7, reason="tap")
+        d._do_action.assert_not_called()
+
+    def test_silence_before_stop_tap_deadline_never_pastes(self):
+        d = make_daemon(parse_bind())
+        d.view = daemon.CaptureView(7, "recording", "key", 1., "rightalt", "toggle")
+        d._finish_record = Mock()
+        d._do_action = Mock()
+        self.tap(d, 2.)
+        d.view = daemon.CaptureView(7)
+        d._expire_pending_taps(2.4)
+        d._finish_record.assert_not_called()
+        d._do_action.assert_not_called()
+
     def test_double_tap_reuses_toggle_lifecycle_for_playback(self):
         bind = parse_bind(tap="", hold="", double_tap="playback")
         d = make_daemon(bind)
