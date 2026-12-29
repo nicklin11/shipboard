@@ -356,7 +356,7 @@ class _Daemon:
         # dir and propagating out of run() into a systemd crash loop.
         lock_fh = draft_lock = None
         tmp_dir: Path | None = None
-        recognition = None
+        recognition = output = None
         try:
             if realtime and not self._engine:
                 raise RuntimeError("realtime_send requires tinyasr_dir")
@@ -380,6 +380,7 @@ class _Daemon:
             output = Output(deferred=bool(self._jobs)) if realtime else None
             if output:
                 output.timing = timing
+                output.cancel = self._stop_event
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
             if not playback and getattr(self, "_engine", None):
@@ -404,6 +405,8 @@ class _Daemon:
             else:
                 proc = record_wav(wav) if playback else start_recording(wav)
         except Exception as exc:
+            if output:
+                output.close()
             if recognition:
                 recognition.cancel()
             if timing:
@@ -507,6 +510,8 @@ class _Daemon:
         session = self._take_record()
         if session is None:
             return
+        if session.output:
+            session.output.seal()
         if session.timing:
             session.timing.mark("release")
         duration = time.monotonic() - session.started

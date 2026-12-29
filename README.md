@@ -92,19 +92,57 @@ With [TinyASR](contrib/tinyasr/README.md) configured, add
 Use a distinctive phrase to avoid unintended sends. Settings are available in
 `shipboard setup`. Restart after editing TOML.
 
-Repeated drafts paste matching prefixes into the focused window, holding back
-two to six words for corrections. At stop the remaining text is pasted once,
-`both_send_enter` controls submission, and the full result goes to the clipboard.
-Keep the same field focused and avoid typing or switching panes. On Niri a
-detected window change suppresses further injection. Other desktops follow focus.
-If a final revision conflicts with inserted text or injection fails, review the draft
-and replace it from the clipboard. Shipboard never erases earlier input.
+Each new hypothesis replaces the current draft, including corrections and
+deletions. Slow editors skip obsolete drafts. At release Shipboard copies
+the complete result and reconciles the field once. With `both_send_enter`
+enabled it requests the field's own Activate action once, even if the draft
+already matches. No global keys are sent for this mode.
+
+By default, inline editing requires Niri and a focused plain text field exposing AT-SPI
+Text and EditableText through the window's process. The helper uses
+`/usr/bin/python3` with PyGObject and Atspi 2.0. It reads up to 65,536
+characters of surrounding text in memory to check the caret, selection and
+both sides of the draft. It never logs that text. GTK entries can support
+this. Expect clipboard-only delivery in terminals, browser processes without
+a matching accessible field, other compositors and unsupported editors.
+If a check fails or Activate is unavailable, review any existing draft before
+pasting. Ordinary recording and manual paste still use the configured shortcut.
+
+Keep focus and the cursor still. Checks are snapshots, so movement away and
+back between checks can be missed. AT-SPI deletion and insertion are separate
+calls. Concurrent edits or application failure can interrupt a replacement.
+Shipboard stops on uncertainty and never retries a failed operation.
 
 TinyASR buffers up to 64 microphone chunks while the decoder is busy.
 Stopping at capacity still lets the decoder process every queued chunk.
 If another chunk arrives while full, Shipboard skips final delivery and
 tries to save the recording for `shipboard retry`. Check any draft already
 inserted before pasting the recovered transcript.
+
+### Experimental Wayland preedit on Niri
+
+With TinyASR set up, run `SHIPBOARD_REALTIME_IME=1 shipboard restart`
+for a detached daemon. For a service, set the variable in its environment.
+Restart without the variable to revert. **Use only without another input
+method**. A competing connection disrupted the active IME in nested Niri
+26.04. Start with a scratch document and Enter disabled.
+
+For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI.
+The application must enable text-input-v3. In a fresh VSCodium process,
+`--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`
+worked in an isolated session. **Editors can autosave interim drafts**.
+GTK 3 and Qt 6 entries received revisions. Kitty and Alacritty received
+protocol events. Brave Origin did not activate in the test session.
+
+The IME sends one final commit and never presses Enter. Existing AT-SPI
+Enter settings still apply on fallback. Once bound to a field, Shipboard
+stops inline updates on reported focus loss, password/PIN or sensitive
+hints, or protocol failure. A reported selection or change to the caret or
+surrounding text also blocks insertion. Clients can omit these reports.
+If the IME loses its target during setup, delivery stays clipboard-only.
+The final transcript still goes to the clipboard. Drafts show up to the
+last 4,000 UTF-8 bytes. Longer finals stay on the clipboard. Check the
+field before pasting because Wayland does not confirm application edits.
 
 ## Live playback transcription
 

@@ -75,7 +75,8 @@ class Stream:
             self.timing.mark("finished" if pcm is None else "pushed", self.seq)
         if not data:
             raise RuntimeError("TinyASR decode failed")
-        draft = []
+        # None means no text event. An empty list clears the mutable tail.
+        draft = None
         for event in json.loads(data):
             if self.timing:
                 kind = event["type"]
@@ -91,7 +92,7 @@ class Stream:
                 draft = []
         if pcm is None:
             return " ".join(self.words)
-        if draft:
+        if draft is not None:
             return " ".join(self.words + [w["text"] for w in draft])
 
 
@@ -181,8 +182,8 @@ class Recognition(threading.Thread):
                             break
                         draft = stream.update(pcm)
                         if self.timing:
-                            self.timing.mark("emit" if draft else "no_draft", self.seq)
-                        if draft and not self.cancelled.is_set():
+                            self.timing.mark("emit" if draft is not None else "no_draft", self.seq)
+                        if draft is not None and not self.cancelled.is_set():
                             self.preview(draft)
         except Exception as exc:
             self.error = f"TinyASR: {exc}"

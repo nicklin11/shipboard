@@ -328,11 +328,12 @@ def test_failed_handoff_releases_slot_and_saves_audio(daemon, monkeypatch, stage
 
 
 def setup_realtime(d, monkeypatch):
+    monkeypatch.delenv("SHIPBOARD_REALTIME_IME", raising=False)
     d._engine = Mock()
     factory = Mock(side_effect=lambda *args: Mock())
     monkeypatch.setattr(sb, "Recognition", factory)
-    monkeypatch.setattr(realtime, "focus", Mock(return_value=7))
-    monkeypatch.setattr(realtime, "send_keys", Mock())
+    monkeypatch.setattr(realtime, "focus", Mock(return_value=(7, 42)))
+    monkeypatch.setattr(realtime, "Editor", Mock())
     monkeypatch.setattr(realtime, "copy_to_clipboard", Mock())
     monkeypatch.setattr(realtime, "DRY_RUN", False)
 
@@ -374,7 +375,8 @@ def test_wake_draft_waits_for_ordinary_delivery(daemon, monkeypatch):
     assert complete(d) == "sent"
     b.output.preview.assert_called_once_with("latest")
     b.recognition.end_input.assert_called_once()
-    realtime.send_keys.assert_called_once_with(enter=False)
+    realtime.Editor.return_value.replace.assert_called_once_with("", "final")
+    realtime.Editor.return_value.enter.assert_not_called()
     stt.copy_to_clipboard.assert_called_once_with("A")
     d._paste(False)
     sb.send_keys.assert_called_once_with(enter=False)
@@ -387,7 +389,7 @@ def test_realtime_admission_trace_during_delivery(daemon, monkeypatch, changed):
     monkeypatch.setattr(sb, "BOTH_SEND_ENTER", True)
     factory = setup_realtime(daemon, monkeypatch)
     factory.side_effect = [Mock(**{"finish.return_value": text}) for text in ("first", "second")]
-    started, release = block(realtime.send_keys)
+    started, release = block(realtime.Editor.return_value.enter)
     try:
         a = capture(daemon, realtime=True)
         assert started.wait(3)
@@ -408,9 +410,10 @@ def test_realtime_admission_trace_during_delivery(daemon, monkeypatch, changed):
     finally:
         release.set()
     assert complete(daemon) == "copied"
-    assert realtime.send_keys.call_args_list == [call(enter=True)] * (1 if changed else 2)
+    assert realtime.Editor.return_value.enter.call_args_list == (
+        [call("first")] if changed else [call("first"), call("second")])
     assert realtime.copy_to_clipboard.call_args_list == (
-        [call("first")] * 2 + [call("second")] * (1 if changed else 2))
+        [call("first"), call("second")])
     stt.copy_to_clipboard.assert_called_once_with("third")
     assert a.draft_lock.closed and b.draft_lock.closed
     assert any(a.id in line and line.endswith("stage=complete") for line in lines)
@@ -438,7 +441,7 @@ def test_shutdown_discards_deferred_draft(daemon, monkeypatch):
     finally:
         release.set()
     assert b.output.closed and b.draft_lock.closed and not b.directory.exists()
-    realtime.send_keys.assert_not_called()
+    realtime.Editor.return_value.replace.assert_not_called()
     realtime.copy_to_clipboard.assert_not_called()
 
 
