@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -30,3 +33,30 @@ def open_lock(path: os.PathLike | str):
         pass
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     return os.fdopen(fd, "r+")
+
+
+@contextmanager
+def delivery_lock(path, cancel=None):
+    """Serialize a clipboard transaction, including paste and optional Enter."""
+    with open_lock(f"{path}.delivery") as lock:
+        if cancel is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            while not cancel.is_set():
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    cancel.wait(.02)
+            else:
+                raise CancelledError
+        yield
+
+
+def manual_paste(path, send, *, enter, cancel=None):
+    # Share admission with daemon dictation, exclude live and one-shot writers.
+    with open_lock(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with delivery_lock(path, cancel):
+            if cancel is None or not cancel.is_set():
+                send(enter=enter)

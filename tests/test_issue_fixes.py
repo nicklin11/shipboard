@@ -97,13 +97,14 @@ def test_start_failure_releases_everything():
     d = _daemon(tmp, boom)
     before = set(Path(tempfile.gettempdir()).glob("shipboard-*"))
     d._start_record(key="x", mode="tap")  # must not raise
-    assert not d.recording and d._session is None
-    assert d.wake_rec is False
+    assert not d.view.recording and d._session is None
+    assert d.view.wake_started is None
     assert set(Path(tempfile.gettempdir()).glob("shipboard-*")) == before
     # lock is free again: a second attempt can take it
     import fcntl
     with open(sbd.LOCK_PATH, "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    d.shutdown()
     assert any("Cannot start recording" in str(n) for n in notes)
 
 
@@ -111,12 +112,12 @@ def test_wake_rec_cleared_on_finish():
     tmp = tempfile.mkdtemp(prefix="sb-test-")
     proc = _Proc()
     d = _daemon(tmp, lambda _wav: proc)
-    sbd._transcribe_copy = lambda wav: ("t", "t")
     sbd.MIN_RECORDING = 99  # finish early path: "too short"
     d._start_record(wake=True)
-    assert d.recording
+    assert d.view.recording
     d._finish_record()  # finished by a key/max-hold, not the wake loop
-    assert d.wake_rec is False
+    assert d.view.wake_started is None
+    d.shutdown()
 
 
 # --- #27 ------------------------------------------------------------------
@@ -128,7 +129,7 @@ def test_shutdown_reaps_recorder():
     tmp_dir = d._session.directory
     d.shutdown()
     assert proc.signals, "recorder was not stopped"
-    assert not d.recording and not Path(tmp_dir).exists()
+    assert not d.view.recording and not Path(tmp_dir).exists()
     d.shutdown()  # idempotent
 
 

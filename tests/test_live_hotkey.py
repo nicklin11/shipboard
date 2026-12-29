@@ -4,6 +4,7 @@ import fcntl
 import io
 import subprocess
 import sys
+from queue_helpers import complete
 import tempfile
 import threading
 import unittest
@@ -41,9 +42,10 @@ class HotkeyTests(unittest.TestCase):
         self.enterContext(patch.object(daemon, "KEY_BINDINGS", bindings))
         self.enterContext(patch.object(daemon, "STOP_GUARD", 0))
         self.enterContext(patch.object(daemon, "_notify"))
+        self.enterContext(patch.object(daemon, "LOCK_PATH", self.lock))
         self.mic = self.enterContext(patch.object(daemon, "start_recording"))
         self.enterContext(patch.object(hotkey, "LOCK_PATH", self.lock))
-        self.enterContext(patch.object(hotkey, "_write_state"))
+        self.enterContext(patch.object(daemon, "_write_state"))
         self.enterContext(patch.object(hotkey, "_notify"))
         self.enterContext(patch.object(hotkey, "LIVE_LANGUAGE", "ru"))
         self.enterContext(patch.object(hotkey.model, "load_recognizer"))
@@ -67,7 +69,7 @@ class HotkeyTests(unittest.TestCase):
         self.assertTrue(self.ready.wait(3))
         self.recorder.assert_called_once_with(7)
         self.assertEqual(self.feed.call_args.args[2], "ru")
-        self.assertTrue(self.d.recording)
+        self.assertTrue(self.d.view.recording)
         self.mic.assert_not_called()
 
     def finished(self):
@@ -75,7 +77,7 @@ class HotkeyTests(unittest.TestCase):
         session.join(3)
         self.assertFalse(session.is_alive())
         self.d._reap_live()
-        self.assertFalse(self.d.recording)
+        self.assertFalse(self.d.view.recording)
         self.assertIsNone(self.d._live)
         self.assertFalse(self.out.getvalue())
         with self.lock.open() as lock:
@@ -90,19 +92,23 @@ class HotkeyTests(unittest.TestCase):
 
         with (patch.object(daemon, "record_wav", side_effect=record),
               patch.object(daemon, "stop_recording"),
-              patch.object(daemon, "_write_state"),
               patch.object(daemon, "LIVE_LANGUAGE", "ru"),
               patch.object(daemon, "MIN_RECORDING", 0),
-              patch.object(daemon, "_transcribe_copy", return_value=("ok", "2 chars")) as copy):
+              patch.object(daemon, "transcribe_text", return_value="ok") as decode,
+              patch.object(daemon, "copy_transcript", return_value=("ok", "2 chars")) as copy):
             self.d._on_key_press(SHIFT)
             self.d._on_key_release(SHIFT)
-            self.assertTrue(self.d.recording)
+            self.assertTrue(self.d.view.recording)
             copy.assert_not_called()
             self.d._on_key_press(SHIFT)
             self.d._on_key_release(SHIFT)
-            self.assertFalse(self.d.recording)
+            self.assertFalse(self.d.view.recording)
+            complete(self.d)
+            self.d._drain_requests()
+            self.assertGreater(self.d._playback_ready_at, 0)
             copy.assert_called_once()
-            self.assertEqual(copy.call_args.kwargs, {"language": "ru"})
+            self.assertEqual(decode.call_args.kwargs, {"language": "ru"})
+            copy.assert_called_once_with("ok", cancel=self.d._stop_event)
             self.mic.assert_not_called()
             self.send.assert_not_called()
 
@@ -120,12 +126,12 @@ class HotkeyTests(unittest.TestCase):
     def test_switch_during_live_flush(self):
         session = unittest.mock.Mock()
         self.d._live = session
-        self.d.recording = True
+        self.d.view = daemon.CaptureView(1, "live")
         event = unittest.mock.Mock(code=SHIFT)
         self.assertTrue(self.d._playback_busy(event))
         session.is_alive.return_value = False
         self.assertFalse(self.d._playback_busy(event))
-        self.assertFalse(self.d.recording)
+        self.assertFalse(self.d.view.recording)
 
     def test_tap_toggles_playback_and_blocks_mic(self):
         self.start()
@@ -159,7 +165,7 @@ class HotkeyTests(unittest.TestCase):
         self.sinks.return_value = ({}, None)
         self.d._on_key_press(SHIFT)
         self.d._on_key_release(SHIFT)
-        self.assertFalse(self.d.recording)
+        self.assertFalse(self.d.view.recording)
         self.recorder.assert_not_called()
         self.mic.assert_not_called()
 
@@ -168,7 +174,7 @@ class HotkeyTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.d._do_action("live", "rightshift", "toggle")
             self.recorder.assert_not_called()
-            self.assertFalse(self.d.recording)
+            self.assertFalse(self.d.view.recording)
 
     def test_model_failure_reaps_recorder(self):
         self.feed.side_effect = RuntimeError("model missing")

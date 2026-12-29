@@ -46,33 +46,36 @@ class FakePopen:
         kind = self.chunks.pop(0)
         return (VOICE if kind == "v" else QUIET) * (n // 2)
 
+    def close(self):
+        pass
+
+    def wait(self, timeout):
+        return 0
+
     def terminate(self):
         self.terminated = True
 
 
+sbd._ns.read_frame = lambda pipe, size, active: pipe.read(size)
+
+
 def make_daemon(mode, gen=0):
-    d = object.__new__(sbd._Daemon)
-    d.recording = True
-    d.rec_proc = None
-    d.rec_t0 = time.monotonic()
-    d.autosend = False
-    d._rec_key = "rightalt"
-    d._rec_mode = mode
-    d._rec_gen = gen
+    d = sbd._Daemon()
+    d.view = sbd.CaptureView(gen, "recording", "key", mode=mode)
     d.finished = []
-    d._finish_record = lambda generation=None, reason=None: (
-        d.finished.append(time.monotonic()), setattr(d, "recording", False))
+    d._finish_record = lambda generation=None, reason=None: d.finished.append(time.monotonic())
     return d
 
 
 def run_watcher(chunks, mode="tap", gen=None):
     d = make_daemon(mode)
     t0 = time.monotonic()
-    sbd.subprocess.Popen = lambda cmd, **kw: FakePopen(chunks)
+    sbd._ns.open_stream = lambda cmd, **kw: FakePopen(chunks)
     if gen is None:
         d._tap_silence_watch()
     else:
         d._tap_silence_watch(gen)
+    d._drain_requests()
     return d, time.monotonic() - t0
 
 
@@ -116,7 +119,8 @@ elif dt > 2.0:
 #    though the CURRENT recording is mid-speech
 d = make_daemon("toggle", gen=0)
 sbd.subprocess.Popen = lambda cmd, **kw: FakePopen(["v"] * 5 + ["s"] * 30)
-d._tap_silence_watch(d._rec_gen + 1)
+d._tap_silence_watch(d.view.generation + 1)
+assert d.requests.empty()
 if d.finished:
     fails.append("stale-gen: watcher finished a newer recording")
 
@@ -131,21 +135,18 @@ print("OK: silence auto-stop for tap/toggle + stale-gen guard (6 scenarios)")
 from unittest.mock import Mock
 
 def check_wake_stop():
-    d = object.__new__(sbd._Daemon)
+    d = sbd._Daemon()
     d._code_to_bind = {100: dict(key="rightalt", toggle="record", hold="record_send")}
     d._key_down = {100: 1.0}
     d._ignored_down = set()
     d._pending_hold = {}
-    d.recording = d.wake_rec = True
-    d._rec_gen = 7
+    d.view = sbd.CaptureView(7, "recording", "wake", 1.)
     d._finish_record = Mock()
     d._on_key_press(100)
     d._finish_record.assert_called_once_with(generation=7, reason="wake_key")
     assert not d._note_release(100, 2.0)
     assert not d._key_down and not d._pending_hold
 
-    d._rec_key = None
-    d._rec_mode = None
     d._code_to_bind[100]["key"] = "rightshift"
     d._on_key_press(100)
     assert d._finish_record.call_count == 1

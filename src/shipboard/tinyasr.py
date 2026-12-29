@@ -116,6 +116,7 @@ class Recognition(threading.Thread):
         self.cancelled = threading.Event()
         self.error = None
         self.text = ""
+        self.input_closed = False
 
     def feed(self, pcm):
         if not self.cancelled.is_set():
@@ -156,7 +157,12 @@ class Recognition(threading.Thread):
         except queue.Full:
             pass
 
-    def finish(self):
+    def end_input(self):
+        # The recorder owner calls this before FIFO handoff so a slow earlier
+        # delivery cannot keep the model lock and starve the next capture.
+        if self.input_closed:
+            return
+        self.input_closed = True
         # Capture has stopped. A full queue still contains valid audio, so
         # wait for space for the end marker instead of reporting a lost frame.
         if not self.cancelled.is_set():
@@ -165,6 +171,9 @@ class Recognition(threading.Thread):
             except queue.Full:
                 self.cancel()
                 raise RuntimeError("TinyASR drain timed out") from None
+
+    def finish(self):
+        self.end_input()
         self.join(timeout=10)
         if self.is_alive():
             self.cancel()

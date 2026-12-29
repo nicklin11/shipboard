@@ -83,6 +83,7 @@ _expect_section = {
     "min_recording": "Recording & keys",
     "tap_stop_silence": "Recording & keys",
     "whisper_url": "STT / whisper",
+    "stt_queue_max": "STT / whisper",
     "normalize": "STT / whisper",
     "prompt": "STT / whisper",
     "wakeword_enabled": "Wake words",
@@ -145,6 +146,7 @@ values.update({
     "normalize": True,
     "record_rate": 48000,                 # int
     "kws_threads": 4,
+    "stt_queue_max": 7,
     "max_hold": 12.5,                     # float
     "min_recording": 0.75,
     "wakeword_silence_level": 250.0,
@@ -186,6 +188,8 @@ for b in binds:
           f"bare key swallowed into [[key_bind]]: {set(b) - _allowed_bind_keys}")
 
 # conversions survive the roundtrip with the right TOML types
+check(parsed["stt_queue_max"] == 7 and type(parsed["stt_queue_max"]) is int,
+      "int roundtrip: stt_queue_max")
 check(parsed["paste_combo"] == "ctrl+alt+v"
       and isinstance(parsed["paste_combo"], str), "str roundtrip: paste_combo")
 check(parsed["send_enter"] is False and isinstance(parsed["send_enter"], bool),
@@ -239,6 +243,14 @@ def _drive(feeds):
     check(stdin.read() == "", "CLI drive did not consume all fed lines")
     return out.getvalue(), tomllib.loads(_TMP_CONFIG.read_text())
 
+
+st._CFG["stt_queue_max"] = 7
+_, parsed = _drive(["s", "q"])
+check(parsed["stt_queue_max"] == 7, "CLI save lost existing queue capacity")
+out, parsed = _drive(["2", "1", "5", "q", "s", "q"])
+check("STT queue capacity" in out and parsed["stt_queue_max"] == 5,
+      "CLI queue edit did not persist")
+st._CFG.clear()
 
 # 4a. field edit path (section 1 -> field 2 = min_recording -> 0.4)
 out, parsed = _drive(["1", "2", "0.4", "q", "s", "q"])

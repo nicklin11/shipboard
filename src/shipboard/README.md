@@ -6,7 +6,7 @@ See the [project README](../../README.md) for installation, configuration, and C
 
 | Module | Responsibility |
 |---|---|
-| `daemon.py` | Input event loop, recording lifecycle, trigger dispatch and deferred key injection |
+| `daemon.py` | Input event loop, recording lifecycle, trigger dispatch and FIFO transcription |
 | `audio.py` | Audio capture and recorder lifecycle, including optional noise suppression |
 | `stt.py` | Whisper HTTP requests, server wake-up, transcript parsing and the transcribe-and-copy helper |
 | `actions.py` | Text normalization, clipboard, notifications and key injection wrappers |
@@ -36,7 +36,9 @@ Automatic paste targets the focused window at delivery time, not necessarily the
 
 ## Recording lifecycle
 
-The daemon tracks an active `_Recording` session, including its recorder, temporary directory and lock. `_claim_record` and the recording generation guard coordinate competing stop events. Whisper transcription and clipboard delivery are currently coupled through `_transcribe_copy`; deferred key injection uses `_inject_q`. Failed STT recordings can be retained for `shipboard retry`.
+The daemon loop owns the capture view, session, finalization and job list. Wake and tap readers publish generation-tagged requests through `lifecycle.py`. The owner submits recorder stop separately from recognition and admits the next capture only after handing the finalized WAV to the single STT worker. The worker runs automatic delivery synchronously and cleans up the session. A successful cancellation of a queued future returns cleanup to the owner.
+
+Each session retains a shared flock on `LOCK_PATH` through delivery. Live and one-shot writers require exclusive access. Manual paste shares admission and uses the same exclusive `.delivery` flock as automatic copy and injection. It can therefore run while Whisper is busy. Failed recordings can be retained for `shipboard retry`.
 
 The Linux daemon uses evdev and the recording path normally uses PipeWire. Platform adapters provide additional implementations for individual operations; this does not imply full daemon support on every platform.
 

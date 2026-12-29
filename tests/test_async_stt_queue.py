@@ -1,0 +1,368 @@
+"""Drive the real owner/worker handoffs with synthetic audio and event barriers."""
+import fcntl
+import json
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, call
+
+import pytest
+
+from queue_helpers import complete, handoff
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shipboard import cli, daemon as sb, failed, logstate, stt
+
+
+@pytest.fixture
+def daemon(tmp_path, monkeypatch):
+    def record(wav):
+        wav.write_bytes(b"sample")
+        return Mock()
+
+    for name, value in dict(
+        LOCK_PATH=tmp_path / "lock", STT_QUEUE_MAX=3, KEY_BINDINGS=[], TINYASR_DIR="",
+        KEEP_AUDIO_DIR=None, MIN_RECORDING=0, TAP_STOP_SILENCE=0,
+        start_recording=Mock(side_effect=record), record_wav=record,
+        stop_recording=Mock(), send_keys=Mock(), _notify=Mock(), _log=Mock(),
+        SEND_ENTER=True, BOTH_SEND_ENTER=False,
+    ).items():
+        monkeypatch.setattr(sb, name, value)
+    monkeypatch.setattr(failed, "FAILED_DIR", tmp_path / "failed")
+    monkeypatch.setattr(logstate, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(logstate, "_snapshot", {})
+    monkeypatch.setattr(logstate, "_last_sample", {})
+    logstate._write_state(state="running")
+    monkeypatch.setattr(stt, "transcribe", Mock(side_effect=lambda wav, **kw: wav.read_text()))
+    monkeypatch.setattr(stt, "copy_to_clipboard", Mock())
+    d = sb._Daemon()
+    yield d
+    d.shutdown()
+
+
+def capture(d, name="A", **kwargs):
+    assert d._start_record("x", "toggle", **kwargs)
+    session = d._session
+    (session.directory / "rec.wav").write_text(name)
+    d._finish_record()
+    handoff(d)
+    return session
+
+
+def block(mock):
+    entered, release = threading.Event(), threading.Event()
+
+    def wait(*args, **kwargs):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("test barrier")
+        return "A"
+
+    mock.side_effect = wait
+    return entered, release
+
+
+def state():
+    return json.loads(logstate.STATE_PATH.read_text())
+
+
+def test_capture_continues_while_stt_blocked_and_fifo_delivery(daemon):
+    d = daemon
+    started, resume = block(stt.transcribe)
+    sending, sent = block(sb.send_keys)
+    try:
+        a = capture(d, autosend=True)
+        assert started.wait(3)
+        b, c = capture(d, "B"), capture(d, "C")
+        assert len({s.directory for s in (a, b, c)}) == 3
+        assert state()["queue_depth"] == 3 and state()["queued_jobs"] == 2
+        stt.transcribe.side_effect = lambda wav: wav.read_text()
+        resume.set()
+        assert sending.wait(3)
+        stt.transcribe.assert_called_once()
+        stt.copy_to_clipboard.assert_called_once_with("A")
+    finally:
+        resume.set()
+        sent.set()
+    assert complete(d) == "copied"
+    assert stt.copy_to_clipboard.call_args_list == [call("A"), call("B"), call("C")]
+    sb.send_keys.assert_called_once_with(enter=False)
+    assert all(s.lock.closed and not s.directory.exists() for s in (a, b, c))
+    assert state()["queue_depth"] == 0
+
+
+def test_full_queue_backpressure_reserves_before_capture(daemon, monkeypatch):
+    monkeypatch.setattr(sb, "STT_QUEUE_MAX", 1)
+    entered, release = block(stt.transcribe)
+    try:
+        capture(daemon)
+        assert entered.wait(3)
+        assert not daemon._start_record()
+        sb.start_recording.assert_called_once()
+        daemon._notices.submit(lambda: None).result(3)
+        assert "queue full" in sb._notify.call_args.args[1]
+    finally:
+        release.set()
+    complete(daemon)
+    assert daemon._start_record()
+
+
+def test_concurrent_stop_requests_finalize_once(daemon):
+    d = daemon
+    assert d._start_record()
+    entered, release = block(sb.stop_recording)
+    barrier = threading.Barrier(3)
+
+    def publish(reason):
+        barrier.wait(3)
+        d.requests.put(sb.Stop(d.view.generation, reason))
+
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(publish, ("timeout", "silence", "key")))
+        d._drain_requests()
+        assert entered.wait(3)
+        assert state()["capture"] == "finalizing"
+        assert not d._start_record()
+        stt.transcribe.assert_not_called()
+    finally:
+        release.set()
+    complete(d)
+    sb.stop_recording.assert_called_once()
+    stt.transcribe.assert_called_once()
+
+
+def test_stale_generation_and_old_completion_preserve_new_capture(daemon):
+    d = daemon
+    entered, release = block(stt.transcribe)
+    try:
+        capture(d)
+        assert entered.wait(3)
+        old = d.view.generation
+        assert d._start_record(wake=True)
+        before = state()
+        d.requests.put(sb.Stop(old, "silence"))
+    finally:
+        release.set()
+    complete(d)
+    d._drain_requests()
+    assert d.view.recording
+    after = state()
+    for key in ("capture", "state", "generation", "started", "trigger"):
+        assert after[key] == before[key]
+    assert after["processing_active"] == after["queued_jobs"] == 0
+
+
+def test_manual_paste_and_external_exclusion_during_http(daemon, monkeypatch, tmp_path):
+    d = daemon
+    monkeypatch.setattr(cli, "LOCK_PATH", sb.LOCK_PATH)
+    monkeypatch.setattr(cli, "SCROLL_SEND_ENTER", False)
+    monkeypatch.setattr(cli, "send_keys", sb.send_keys)
+    monkeypatch.setattr(sb, "LiveSession", Mock())
+    entered, release = block(stt.transcribe)
+    try:
+        capture(d)
+        assert entered.wait(3)
+        d._start_live("x", "toggle", True)
+        sb.LiveSession.assert_not_called()
+        with sb.LOCK_PATH.open() as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"sample")
+        assert cli._process_main([str(clip), "--copy"]) != 0
+        d._do_action("paste", "x", "tap")
+        d.requests.put(sb.Paste(d.view.generation, False))
+        d._drain_requests()
+        d._manual.submit(lambda: None).result(3)
+        assert cli._send_main() == 0
+        assert sb.send_keys.call_args_list == [call(enter=True), call(enter=False), call(enter=False)]
+        stt.copy_to_clipboard.assert_not_called()
+    finally:
+        release.set()
+    complete(d)
+    with sb.LOCK_PATH.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("stage", ["decode", "copy", "send", "archive", "notice", "recovery"])
+def test_failure_then_success_and_cleanup(daemon, monkeypatch, tmp_path, stage):
+    error = ValueError("private")
+    if stage == "archive":
+        monkeypatch.setattr(sb, "KEEP_AUDIO_DIR", tmp_path / "archive")
+        monkeypatch.setattr(sb.shutil, "copy", Mock(side_effect=error))
+    elif stage == "notice":
+        sb._notify.side_effect = error
+    elif stage == "send":
+        sb.send_keys.side_effect = error
+    elif stage == "copy":
+        stt.copy_to_clipboard.side_effect = [error, None]
+    else:
+        monkeypatch.setattr(sb, "transcribe_text", Mock(side_effect=[error, "B"]))
+        if stage == "recovery":
+            monkeypatch.setattr(sb, "save_failed", Mock(side_effect=error))
+    a = capture(daemon, autosend=True)
+    b = capture(daemon, "B")
+    assert complete(daemon) == "copied"
+    assert stt.copy_to_clipboard.call_args == call("B")
+    assert [f.read_bytes() for f in failed.list_failed()] == (
+        [b"A"] if stage in ("decode", "copy") else [])
+    assert all(s.lock.closed and not s.directory.exists() for s in (a, b))
+    assert "private" not in str(sb._log.call_args_list)
+    assert state()["queue_depth"] == 0
+
+
+def test_shutdown_cancels_active_queued_and_finalizing(daemon):
+    d = daemon
+    active, stopping = threading.Event(), threading.Event()
+
+    def paused(event):
+        def wait(*args):
+            event.set()
+            assert d._stop_event.wait(3)
+            return "A"
+        return wait
+
+    stt.transcribe.side_effect = paused(active)
+    a = capture(d)
+    assert active.wait(3)
+    b = capture(d, "B")
+    sb.stop_recording.side_effect = paused(stopping)
+    assert d._start_record()
+    c = d._session
+    d._finish_record()
+    assert stopping.wait(3)
+    d.shutdown()
+    assert not d._jobs and not d._finalizing
+    assert all(s.lock.closed and not s.directory.exists() for s in (a, b, c))
+    assert sb.stop_recording.call_count == 3
+    stt.transcribe.assert_called_once()
+    stt.copy_to_clipboard.assert_not_called()
+    sb.send_keys.assert_not_called()
+
+
+def test_shutdown_after_copy_suppresses_send(daemon):
+    entered = threading.Event()
+
+    def copying(text):
+        entered.set()
+        assert daemon._stop_event.wait(3)
+
+    stt.copy_to_clipboard.side_effect = copying
+    a = capture(daemon, autosend=True)
+    assert entered.wait(3)
+    daemon.shutdown()
+    sb.send_keys.assert_not_called()
+    assert a.lock.closed and not a.directory.exists()
+
+
+def test_playback_readiness_from_real_completion(daemon):
+    d = daemon
+    d._code_to_bind[1] = {"key": "x", "toggle": "playback"}
+    event = Mock(code=1)
+    entered, release = block(stt.transcribe)
+    try:
+        capture(d, playback=True)
+        assert entered.wait(3)
+        assert d._playback_busy(event)
+        assert d._start_record("y", "hold")
+    finally:
+        release.set()
+    complete(d)
+    assert d._playback_ready_at > 0
+    event.timestamp.return_value = d._playback_ready_at - .01
+    assert d._playback_busy(event)
+    event.timestamp.return_value = d._playback_ready_at + .01
+    assert not d._playback_busy(event)
+
+
+def test_shutdown_while_waiting_for_delivery_lock(daemon, monkeypatch):
+    # Hold the same flock as an external --send. Observe the actual contention
+    # before shutdown, then keep the lock held until the worker has exited.
+    from shipboard import locks
+
+    contended = threading.Event()
+    real_flock = fcntl.flock
+
+    def observe(file, flags):
+        try:
+            return real_flock(file, flags)
+        except BlockingIOError:
+            contended.set()
+            raise
+
+    with locks.delivery_lock(sb.LOCK_PATH):
+        monkeypatch.setattr(fcntl, "flock", observe)
+        session = capture(daemon, autosend=True)
+        assert contended.wait(3)
+        daemon.shutdown()
+    assert session.lock.closed and not session.directory.exists()
+    stt.copy_to_clipboard.assert_not_called()
+    sb.send_keys.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["stop", "submit"])
+def test_failed_handoff_releases_slot_and_saves_audio(daemon, monkeypatch, stage):
+    from concurrent.futures import wait
+
+    monkeypatch.setattr(sb, "STT_QUEUE_MAX", 1)
+    with monkeypatch.context() as patch:
+        if stage == "stop":
+            patch.setattr(sb, "stop_recording", Mock(side_effect=OSError("stop")))
+        else:
+            patch.setattr(daemon._stt, "submit", Mock(side_effect=RuntimeError("submit")))
+        assert daemon._start_record()
+        session = daemon._session
+        daemon._finish_record()
+        assert not wait([daemon._finalizing.stopped], timeout=3).not_done
+        daemon._drain_requests()
+    if stage == "stop":
+        session.proc.kill.assert_called_once()
+        session.proc.wait.assert_called_once()
+    assert session.lock.closed and not session.directory.exists()
+    assert [f.read_bytes() for f in failed.list_failed()] == [b"sample"]
+    assert state()["state"] == "error"
+    capture(daemon, "B")
+    assert complete(daemon) == "copied"
+    stt.copy_to_clipboard.assert_called_once_with("B")
+
+
+def test_realtime_excludes_pending_delivery_and_manual_paste(daemon, monkeypatch):
+    d = daemon
+    started, resume = block(stt.transcribe)
+    try:
+        capture(d)
+        assert started.wait(3)
+        d._engine = Mock()
+        assert not d._start_record(realtime=True)
+    finally:
+        resume.set()
+    assert complete(d) == "copied"
+
+    output = Mock()
+    worker = Mock()
+    worker.finish.return_value = "final"
+    factory = Mock(return_value=worker)
+    monkeypatch.setattr(sb, "Recognition", factory)
+    monkeypatch.setattr(sb, "Output", Mock(return_value=output))
+    proc = Mock(error=None)
+    proc.poll.return_value = 0
+
+    def record(wav, recognition):
+        wav.write_bytes(b"sample")
+        return proc
+
+    monkeypatch.setattr(sb, "start_recording", record)
+    d.requests.put(sb.WakeStart(d.view.generation, False, realtime=True))
+    d._drain_requests()
+    preview = factory.call_args.args[1]
+    preview("draft")
+    d._paste(False)
+    sb.send_keys.assert_not_called()
+    d._finish_record()
+    preview("late")
+    assert complete(d) == "sent"
+    output.submit.assert_called_once_with("draft")
+    output.finish.assert_called_once_with("final", False)
+    worker.end_input.assert_called_once()
+    stt.copy_to_clipboard.assert_called_once_with("A")

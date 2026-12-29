@@ -237,7 +237,7 @@ hold_threshold = 0.25    # seconds
 
 Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
-clipboard (+Enter per `scroll_send_enter`).
+clipboard (+Enter per `send_enter`).
 
 **Right Alt example: tap pastes, hold records until release, double-tap
 toggles recording.**
@@ -310,7 +310,7 @@ Rules: 1–3 bindings, one action set per key, no overlapping keys.
 | Option | Meaning |
 |---|---|
 | `send_enter` | global default for every paste |
-| `scroll_send_enter` | override for the `paste` action (tap/wake paste) |
+| `scroll_send_enter` | override for wake paste and `--send` |
 | `both_send_enter` | override for `record_send` paths |
 
 ## Wake words
@@ -539,3 +539,52 @@ against how long you actually pause.
 ## License
 
 MIT
+
+
+## Recording while Whisper is busy
+
+The daemon accepts a new dictation once the previous recorder has stopped
+and handed off its WAV. One worker transcribes recordings in order. It
+finishes copying, pasting and optionally pressing Enter for each result
+before starting the next request. Automatic paste targets the window focused
+**at delivery time**. Use copy-only bindings when switching windows.
+
+- Set `stt_queue_max` in the STT / whisper setup section or above the first
+  `[[key_bind]]` table. The default is 4 and the minimum is 1. Each capture
+  reserves one slot through delivery. If all slots are taken, Shipboard
+  refuses the next recording before opening the microphone and sends a
+  notification. A value of 1 disables overlapping capture and processing.
+- `shipboard status` shows capture and processing independently. Queue depth
+  includes the active job and waiting jobs. A recording being finalized
+  still occupies the capture slot. Playback hotkeys ignore presses buffered
+  during playback transcription. Microphone capture can continue.
+- Real-time dictation needs exclusive clipboard access through its final
+  paste. If a previous job is still delivering, wait for it to finish and
+  start dictation again. Other recordings and manual paste are refused
+  while a real-time draft is active.
+- Key and wake paste and `shipboard --send` explicitly paste the **current
+  clipboard**. They can run during recognition, even if the clipboard still
+  contains an earlier result. They wait for an ongoing clipboard transaction.
+  Clipboard-writing live sessions, one-shot recording, `process` and `retry`
+  require exclusive access and cannot overlap daemon dictation. Output-only
+  live streaming can continue.
+- Recognition and copy failures retain private audio for `shipboard retry`
+  when storage is available. Empty clips and unrecognized speech are skipped.
+  A failed paste leaves the copy available. Shipboard never retries a send
+  automatically.
+- On orderly shutdown, the daemon stops admission, discards unfinished and
+  queued recordings and checks cancellation before copying and sending.
+  It waits for active I/O and cleanup. An HTTP request already running uses
+  the normal duration-scaled timeout (120-second minimum). There is no
+  fixed shutdown deadline. An external action already started cannot be
+  undone. Forced termination can leave temporary audio behind.
+
+### Manual acceptance
+
+On an isolated test desktop, enable noise suppression and VAD, choose
+copy-only bindings and use a slow Whisper endpoint. Record A, B and C in
+quick succession and check status and clipboard order. Fill the queue and
+check the refusal notice. Test explicit paste with a harmless clipboard
+during recognition. Repeat with automatic paste in a scratch editor, first
+without Enter, then with Enter. Verify playback readiness, live exclusion,
+failed audio recovery and shutdown during both capture and recognition.

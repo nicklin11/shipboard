@@ -12,6 +12,7 @@ import signal
 import subprocess
 import threading
 import wave
+from contextlib import suppress
 from pathlib import Path
 
 from . import ns as _ns
@@ -31,20 +32,18 @@ class _PcmRecorder:
                str(CHANNELS), "--format", "s16", "--raw", "-"]
         if RECORD_TARGET:
             cmd += ["--target", RECORD_TARGET]
-        self._wav = wave.open(str(path), "wb")
-        self._wav.setnchannels(CHANNELS)
-        self._wav.setsampwidth(2)
-        self._wav.setframerate(RATE)
-        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._chain = _ns.open_stream(cmd)
         try:
-            self._chain = _ns.open_stream(cmd)
-            try:
-                self._thread.start()
-            except BaseException:
-                self._chain.terminate()
-                raise
+            self._wav = wave.open(str(path), "wb")
+            self._wav.setnchannels(CHANNELS)
+            self._wav.setsampwidth(2)
+            self._wav.setframerate(RATE)
+            self._thread = threading.Thread(target=self._pump, daemon=True)
+            self._thread.start()
         except BaseException:
-            self._wav.close()
+            with suppress(Exception):
+                self._wav.close()
+            _ns.close_stream(self._chain)
             raise
 
     def _pump(self):
@@ -69,6 +68,7 @@ class _PcmRecorder:
                 self._wav.close()
             except Exception as exc:
                 self.error = exc
+            _ns.close_stream(self._chain)
 
     def poll(self):
         return None if self._thread.is_alive() else 0
@@ -84,15 +84,12 @@ class _PcmRecorder:
             self._chain._src.send_signal(sig)
 
     def kill(self):
-        self._chain.terminate()
+        self._chain.kill()
 
     def wait(self, timeout=None):
         self._thread.join(timeout)
         if self._thread.is_alive():
             raise subprocess.TimeoutExpired("PCM capture", timeout)
-        self._chain.terminate()
-        if self.recognition:
-            self._chain.wait(timeout=timeout)
         return 0
 
 
@@ -120,3 +117,4 @@ def stop_recording(proc) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+        proc.wait()

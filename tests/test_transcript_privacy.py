@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Transcript text stays out of notifications/logs/state by default (#31)."""
 import sys
+from queue_helpers import complete
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -59,15 +60,15 @@ with tempfile.TemporaryDirectory() as directory:
                         start_recording=record, record_wav=record, time=clock,
                         _notify=Mock(), _log=logs.append, _write_state=Mock(),
                         stop_recording=Mock(), send_keys=Mock(),
-                        _transcribe_copy=Mock(return_value=("hunter2", "hunter2"))):
+                        transcribe_text=Mock(return_value="hunter2")):
         daemon = sb._Daemon()
         assert daemon._start_record(wake=True, autosend=True)
         session = daemon._session
         clock.monotonic.return_value += sb.MAX_HOLD + 1
         daemon._finish_record(reason="max_hold")
-        assert not session.lock.closed and not session.directory.exists()
-        assert not daemon._start_record("x", "hold")
-        daemon._drain_injections()
+        complete(daemon)
+        assert not daemon.view.busy
+        daemon._drain_requests()
         sb.send_keys.assert_called_once_with(enter=sb.BOTH_SEND_ENTER)
         assert session.lock.closed
         assert all(f"session={session.id} trigger=wake" in line for line in logs)
@@ -79,43 +80,53 @@ with tempfile.TemporaryDirectory() as directory:
             assert daemon._start_record("x", mode)
             session = daemon._session
             clock.monotonic.return_value += 2
-            daemon._finish_record(generation=daemon._rec_gen - 1, reason="silence")
+            daemon._finish_record(generation=daemon.view.generation - 1, reason="silence")
             assert daemon._session is session
             barrier = threading.Barrier(3)
             sb.stop_recording.reset_mock()
-            sb._transcribe_copy.reset_mock()
+            sb.transcribe_text.reset_mock()
 
             def finish(reason):
                 barrier.wait(timeout=5)
-                daemon._finish_record(reason=reason)
+                daemon.requests.put(sb.Stop(daemon.view.generation, reason))
 
             with ThreadPoolExecutor(max_workers=3) as pool:
                 list(pool.map(finish, ["silence", "release", "max_hold"]))
+            assert daemon._session is session
+            daemon._drain_requests()
+            complete(daemon)
+            daemon._drain_requests()
             assert sum("complete" in line for line in logs) == 1
             sb.stop_recording.assert_called_once()
-            sb._transcribe_copy.assert_called_once()
+            sb.transcribe_text.assert_called_once()
             assert session.lock.closed and not session.directory.exists()
 
         assert daemon._start_record("x", "toggle", playback=True)
         clock.monotonic.return_value += 2
-        sb._transcribe_copy.side_effect = RuntimeError("private backend exception")
+        sb.transcribe_text.side_effect = RuntimeError("private backend exception")
         with patch.object(sb, "save_failed", return_value=Path("private")) as save:
             daemon._finish_record()
+            complete(daemon)
+            daemon._drain_requests()
             save.assert_called_once()
         assert "processing=stt_error" in logs[-1] and "private" not in str(logs)
-        sb._transcribe_copy.side_effect = sb.ClipboardError("private clipboard")
+        sb.transcribe_text.side_effect = None
         assert daemon._start_record("x", "hold")
         clock.monotonic.return_value += 2
-        with patch.object(sb, "save_failed", return_value=None):
+        with patch.object(sb, "save_failed", return_value=None), patch.object(
+                stt, "copy_to_clipboard", side_effect=OSError("private clipboard")):
             daemon._finish_record()
+            complete(daemon)
+            daemon._drain_requests()
         assert "processing=ok delivery=copy_error" in logs[-1]
-        sb._transcribe_copy.side_effect = None
+        sb.transcribe_text.side_effect = None
         sb.send_keys.side_effect = RuntimeError("private injection")
         assert daemon._start_record(wake=True, autosend=True)
         session = daemon._session
         clock.monotonic.return_value += 2
         daemon._finish_record(reason="silence")
-        daemon._drain_injections()
+        complete(daemon)
+        daemon._drain_requests()
         assert session.lock.closed and "delivery=send_error" in logs[-1]
         assert "private" not in str(logs)
         assert daemon._start_record(wake=True)

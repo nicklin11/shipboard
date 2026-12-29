@@ -9,7 +9,6 @@ from contextlib import suppress
 from ..actions import _notify
 from ..config import LIVE_ENGINE, LIVE_LANGUAGE, LOCK_PATH
 from ..locks import open_lock
-from ..logstate import _write_state
 from . import Transcript, _paste, check_paste_combo, model, playback
 
 
@@ -20,6 +19,7 @@ class LiveSession(threading.Thread):
             check_paste_combo()
         self.transcript = Transcript(copy=not paste, deliver=_paste if paste else None,
                                      display=False)
+        self.outcome = "error"
         self.stopping = threading.Event()
         self.cancelled = threading.Event()
 
@@ -61,16 +61,14 @@ class LiveSession(threading.Thread):
         with self.lock, self.proc:
             try:
                 destination = "clipboard" if self.transcript.copy else "focused window"
-                _write_state(state="live")
                 _notify("shipboard", f"Playback → {destination} ({LIVE_LANGUAGE})")
                 model.stream_audio(self.proc.stdout, LIVE_LANGUAGE, update, LIVE_ENGINE)
                 if not self.stopping.is_set():
                     raise RuntimeError("Playback output disconnected")
-                _write_state(state="idle")
+                self.outcome = "idle"
                 if not self.cancelled.is_set():
                     _notify("shipboard", "Playback transcription stopped")
             except Exception as exc:
-                _write_state(state="error")
                 _notify("shipboard", f"Playback transcription failed: {exc}")
             finally:
                 if self.proc.poll() is None:

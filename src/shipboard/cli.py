@@ -21,7 +21,7 @@ from .config import (DAEMON_LOCK_PATH, LOCK_PATH, SCROLL_SEND_ENTER,
                      SHOW_TRANSCRIPT)
 from .daemon import _Daemon, run_record_cycle
 from .failed import list_failed
-from .locks import open_lock
+from .locks import manual_paste, open_lock
 from .logstate import STATE_PATH, _current_state, _daemon_running, _status_main
 from .setup_tui import _config_main, _setup_main, _tui_main
 from .stt import (segments_to_timestamped_text, transcribe, transcribe_segments)
@@ -227,10 +227,10 @@ def _daemon_main() -> int:
     daemon = _Daemon()
 
     def _terminate(signum, _frame):
-        # Unwind through run() so the finally below reaps the recorder and the
-        # interpreter exits normally (atexit then terminates the wake pw-cat).
-        raise KeyboardInterrupt
+        # Never unwind midway through acquiring or transferring a recorder.
+        daemon.exit_requested = True
 
+    signal.signal(signal.SIGINT, _terminate)
     signal.signal(signal.SIGTERM, _terminate)
     try:
         daemon.run()
@@ -277,16 +277,11 @@ def _restart_main(logfile=None, *, no_log=False) -> int:
 
 def _send_main() -> int:
     """One-shot paste + Enter (manual/backup trigger, e.g. a WM bind)."""
-    # Refuse while a recording is in flight so stale content never pastes.
     try:
-        lock_fh = open_lock(LOCK_PATH)
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lock_fh.close()
-    except OSError:
-        _notify("shipboard", "Recording in progress — skipping paste")
-        return 0
-    try:
-        send_keys(enter=SCROLL_SEND_ENTER)
+        manual_paste(LOCK_PATH, send_keys, enter=SCROLL_SEND_ENTER)
+    except BlockingIOError:
+        _notify("shipboard", "Live or one-shot operation in progress — skipping paste")
+        return 1
     except Exception as exc:
         _notify("shipboard", f"Failed to send: {exc}")
         return 1

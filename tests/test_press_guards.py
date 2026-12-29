@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Debounce and stop-guard keep accidental / too-fast presses harmless."""
+from dataclasses import replace
 import sys
 import time
 from pathlib import Path
@@ -23,23 +24,16 @@ sbd.TAP_STOP_SILENCE = 0  # no silence-watcher thread
 
 
 def make(bind):
-    d = object.__new__(sbd._Daemon)
-    d.recording = False
-    d.rec_t0 = 0.0
-    d.autosend = False
-    d._rec_key = d._rec_mode = None
-    d._rec_gen = 0
-    d._key_down, d._hold_fired, d._pending_hold = {}, set(), {}
-    d._last_key_event, d._ignored_down = {}, set()
+    d = sbd._Daemon()
     d.finished = 0
     d._binding_for = lambda code: bind
 
     def start(key, mode, **kwargs):
-        d.recording, d.rec_t0, d._rec_key, d._rec_mode = True, time.monotonic(), key, mode
+        d.view = sbd.CaptureView(1, "recording", "key", time.monotonic(), key, mode)
 
     def finish(**kwargs):
         d.finished += 1
-        d.recording = False
+        d.view = sbd.CaptureView()
 
     d._start_record, d._finish_record = start, finish
     return d
@@ -63,26 +57,26 @@ sbd.KEY_DEBOUNCE = 0.05
 bind = {"key": "rightalt", "toggle": "record", "tap": "", "hold": ""}
 d = make(bind)
 d._on_key_press(1)
-check("toggle press starts", d.recording and d._rec_mode == "toggle")
+check("toggle press starts", d.view.recording and d.view.mode == "toggle")
 d._on_key_press(1)
-check("fast second press does not stop", d.recording and d.finished == 0)
-d.rec_t0 -= 1.0
+check("fast second press does not stop", d.view.recording and d.finished == 0)
+d.view = replace(d.view, started=d.view.started - 1.)
 d._on_key_press(1)
-check("press after the guard stops", not d.recording and d.finished == 1)
+check("press after the guard stops", not d.view.recording and d.finished == 1)
 
 # --- stop guard: tap-only (acts on release) ------------------------------------
 bind = {"key": "pause", "tap": "record", "hold": "", "toggle": ""}
 d = make(bind)
 d._key_down[1] = 0
 d._on_key_release(1)
-check("tap release starts", d.recording and d._rec_mode == "tap")
+check("tap release starts", d.view.recording and d.view.mode == "tap")
 d._key_down[1] = 0
 d._on_key_release(1)
-check("fast second tap does not stop", d.recording and d.finished == 0)
-d.rec_t0 -= 1.0
+check("fast second tap does not stop", d.view.recording and d.finished == 0)
+d.view = replace(d.view, started=d.view.started - 1.)
 d._key_down[1] = 0
 d._on_key_release(1)
-check("later tap stops", not d.recording and d.finished == 1)
+check("later tap stops", not d.view.recording and d.finished == 1)
 
 # --- stop guard: hold release is never blocked ---------------------------------
 bind = {"key": "k", "hold": "record", "tap": "", "toggle": ""}

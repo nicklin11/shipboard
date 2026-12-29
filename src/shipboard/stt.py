@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import CancelledError
 import json
 import re
 import subprocess
@@ -266,17 +267,27 @@ def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, st
     """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
     what may be shown/logged: a text prefix only if show_transcript is on.
     Raises RuntimeError with a user-facing message on any failure."""
+    return copy_transcript(transcribe_text(wav, language=language))
+
+
+def transcribe_text(wav: Path, *, language: str | None = None) -> str:
     try:
         text = transcribe(wav, language=language) if language else transcribe(wav)
     except Exception as exc:
         raise RuntimeError(f"STT error: {exc}") from exc
-    return copy_transcript(text)
+    return prepare_transcript(text)
 
 
-def copy_transcript(text: str) -> tuple[str, str]:
+def prepare_transcript(text: str) -> str:
     text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")
+    return text
+
+
+def copy_transcript(text: str, *, cancel: threading.Event | None = None) -> tuple[str, str]:
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
     try:
         copy_to_clipboard(text)
     except Exception as exc:

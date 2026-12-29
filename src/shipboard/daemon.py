@@ -14,7 +14,9 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from collections import deque
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO
 from uuid import uuid4
@@ -22,17 +24,18 @@ from uuid import uuid4
 from .actions import _notify, send_keys
 from .audio import start_recording, stop_recording
 from .failed import save_failed
-from .locks import open_lock
+from .lifecycle import CaptureView, Paste, Stop, WakeStart
+from .locks import delivery_lock, manual_paste, open_lock
 from .live.hotkey import LiveSession
 from .live.playback import record_wav
 from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
                      KEY_BINDINGS, KEY_DEBOUNCE, LIVE_LANGUAGE, LOCK_PATH, STOP_GUARD, MAX_HOLD, MIN_RECORDING,
-                     RATE, RECORD_TARGET, SEND_ENTER, TAP_START_GRACE,
+                     RATE, RECORD_TARGET, SEND_ENTER, STT_QUEUE_MAX, TAP_START_GRACE,
                      TAP_STOP_SILENCE, WAKEWORD_ENABLED,
                      _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
-from .stt import ClipboardError, _transcribe_copy, copy_transcript
+from .stt import ClipboardError, _transcribe_copy, copy_transcript, prepare_transcript, transcribe_text
 from .realtime import Output
 from .tinyasr import Engine, Recognition
 from .config import SHOW_TRANSCRIPT, TINYASR_DIR, TINYASR_LANG
@@ -243,6 +246,8 @@ class _Recording:
     directory: Path
     lock: IO
     id: str
+    language: str | None
+    enter: bool
     recognition: Recognition | None = None
     output: Output | None = None
 
@@ -250,6 +255,13 @@ class _Recording:
         elapsed = time.monotonic() - self.started
         _log(f"session={self.id} trigger={self.trigger} mode={self.mode} "
              f"elapsed={elapsed:.3f} {event}")
+
+
+@dataclass(frozen=True)
+class _Finalizing:
+    session: _Recording
+    duration: float
+    stopped: Future[None]
 
 
 @dataclass(frozen=True)
@@ -262,23 +274,25 @@ class _PendingTap:
 
 class _Daemon:
     def __init__(self) -> None:
-        self.recording = False
         self._session: _Recording | None = None
-        self._closing = False
         self._engine = Engine(Path(TINYASR_DIR).expanduser(), TINYASR_LANG) if TINYASR_DIR else None
         self._stop_event = threading.Event()
         self._live: LiveSession | None = None
         self._playback_ready_at = 0.0
-        self.rec_t0 = 0.0
-        self.grace_deadline: float | None = None
-        self.pause_down = False
-        self.wake_rec = False
-        self._inject_q: queue.Queue[tuple[bool, _Recording | None]] = queue.Queue()
-        # _finish_record is reachable from the key path, the silence watcher
-        # and the max-hold check — the claim lock makes sure only one of
-        # them stops/transcribes a cycle (otherwise: double notifications).
-        self._rec_claim = threading.Lock()
-        self._rec_gen = 0  # bumped per started recording; pins a watcher
+        # Only the loop mutates lifecycle fields. Readers take one immutable
+        # snapshot and echo its generation, even for an idle wake detection.
+        self.view = CaptureView()
+        self.requests: queue.SimpleQueue[WakeStart | Stop | Paste] = queue.SimpleQueue()
+        # Recorder stop cannot queue behind HTTP. A manual paste may wait
+        # on delivery, so it must not block either stop or the owner loop.
+        self._finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stop")
+        self._stt = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        self._manual = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paste")
+        self._notices = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notice")
+        self._finalizing: _Finalizing | None = None
+        self._jobs: deque[tuple[_Recording, Future[str]]] = deque()
+        self.exit_requested = False
+        self._readers: list[threading.Thread] = []
         # key->behaviour state
         self._key_down: dict[int, float] = {}  # code -> down_time
         self._hold_fired: set[int] = set()  # codes where hold threshold already fired
@@ -287,8 +301,6 @@ class _Daemon:
         self._double_tap_consumed: set[int] = set()  # second press already fired double_tap
         self._last_key_event: dict[int, float] = {}  # code -> last accepted press/release
         self._ignored_down: set[int] = set()  # presses swallowed by debounce
-        self._rec_key: str | None = None  # which key started current recording
-        self._rec_mode: str | None = None  # "hold" | "toggle" | "tap"
         # quick map code -> binding
         self._code_to_bind: dict[int, dict] = {}
         for b in KEY_BINDINGS:
@@ -298,13 +310,31 @@ class _Daemon:
             except SystemExit:
                 pass
 
+    def _notice(self, message: str) -> None:
+        try:
+            self._notices.submit(self._show_notice, message)
+        except RuntimeError as exc:
+            _log(f"notification unavailable: {type(exc).__name__}")
+
+    @staticmethod
+    def _show_notice(message: str) -> None:
+        try:
+            _notify("shipboard", message)
+        except Exception as exc:
+            _log(f"notification failed: {type(exc).__name__}")
+
     def _binding_for(self, code: int) -> dict | None:
         return self._code_to_bind.get(code)
 
     def _start_record(self, key: str | None = None, mode: str | None = None,
                       notify_label: str | None = None, *, playback: bool = False,
                       wake: bool = False, autosend: bool = False, realtime: bool = False) -> bool:
-        if self.recording or self._closing:
+        if self.view.busy or self._stop_event.is_set():
+            return False
+        # Only the owner admits captures. The sole recording/finalizing
+        # session reserves one slot until it enters the FIFO.
+        if len(self._jobs) >= STT_QUEUE_MAX:
+            self._notice("STT queue full — recording not started")
             return False
         # Acquire lock + tmp dir + recorder as one unit: on ANY failure
         # (foreign-owned lock file, forced-but-missing backend, no pw-record)
@@ -316,26 +346,29 @@ class _Daemon:
         try:
             if realtime and not self._engine:
                 raise RuntimeError("realtime_send requires tinyasr_dir")
-            output = Output() if realtime else None
+            # A draft owns the clipboard from first preview through final paste.
+            # Older FIFO jobs hold shared locks until their delivery completes.
             lock_fh = open_lock(LOCK_PATH)
             try:
-                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                access = fcntl.LOCK_EX if realtime else fcntl.LOCK_SH
+                fcntl.flock(lock_fh, access | fcntl.LOCK_NB)
             except OSError:
                 lock_fh.close()
                 lock_fh = None
+                self._notice("Recording busy — try again after delivery")
                 return False
+            output = Output() if realtime else None
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
             if not playback and getattr(self, "_engine", None):
                 def preview(text):
+                    current = self._session
+                    if not current or current.recognition is not recognition or self._stop_event.is_set():
+                        return
                     if output:
-                        with self._rec_claim:
-                            if not self._closing and self._session and self._session.recognition is recognition:
-                                output.submit(text)
+                        output.submit(text)
                     if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
-                        with self._rec_claim:
-                            if self._session and self._session.recognition is recognition:
-                                print("\r\033[K" + text[-72:], end="", file=sys.__stderr__, flush=True)
+                        print("\r\033[K" + text[-72:], end="", file=sys.__stderr__, flush=True)
 
                 recognition = Recognition(self._engine, preview)
                 recognition.start()
@@ -353,108 +386,207 @@ class _Daemon:
                     pass
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-            _notify("shipboard", f"Cannot start recording: {exc}")
+            self._notice(f"Cannot start recording: {exc}")
             return False
 
         trigger = "wake" if wake else "playback" if playback else "key"
-        action = "realtime_send" if realtime else "record_send" if autosend else "record"
-        session = _Recording(trigger, mode or action,
-                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex, recognition, output)
-        with self._rec_claim:
-            if not self._closing:
-                self._session = session
-                self._rec_gen += 1
-                self.rec_t0 = session.started
-                self._rec_key, self._rec_mode = key, mode
-                self.wake_rec = wake
-                self.recording = True
-                generation = self._rec_gen
-            else:
-                generation = None
-        if generation is None:
-            self._cancel(session)
-            return False
+        session = _Recording(trigger, mode or ("realtime_send" if realtime else "record_send" if autosend else "record"),
+                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex,
+                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output)
+        self._session = session
+        generation = self.view.generation + 1
+        self.view = CaptureView(generation, "recording", trigger, session.started, key, mode)
         session.trace("start")
-        _write_state(state="recording", trigger=mode if trigger == "key" else trigger,
+        _write_state(state="recording", capture="recording", trigger=mode if trigger == "key" else trigger,
                      started=session.started, generation=generation)
         label = notify_label or (_key_label(key) if key else "wake word")
-        _notify("shipboard", f"Recording... ({session.mode} {label})")
+        self._notice(f"Recording... ({session.mode} {label})")
         return True
 
     def _start_live(self, key: str, mode: str, paste: bool) -> None:
-        if self.recording:
+        if self.view.busy or self._stop_event.is_set():
+            return
+        if self._jobs:
+            self._notice("Wait for pending dictation before starting live transcription")
             return
         try:
             session = LiveSession(paste)
             session.start()
         except BlockingIOError:
-            _notify("shipboard", "Another recording is in progress")
+            self._notice("Another recording is in progress")
             return
         except Exception as exc:
-            _notify("shipboard", f"Cannot start playback transcription: {exc}")
+            self._notice(f"Cannot start playback transcription: {exc}")
             return
         self._live = session
-        self.recording = True
-        self.wake_rec = False
-        self._rec_gen += 1
-        self.rec_t0 = time.monotonic()
-        self._rec_key, self._rec_mode = key, mode
+        self.view = CaptureView(self.view.generation + 1, "live", "playback",
+                                time.monotonic(), key, mode)
+
+        _write_state(state="live", capture="live", trigger="playback",
+                     generation=self.view.generation, started=self.view.started)
 
     def _reap_live(self) -> None:
         # Keep the cycle occupied until the final words have been delivered.
         if self._live is not None and not self._live.is_alive():
+            outcome = self._live.outcome
             self._live = None
-            self._rec_key = self._rec_mode = None
-            self.recording = False
+            _write_state(state=outcome, capture="idle")
+            self.view = CaptureView(self.view.generation)
 
-    def _claim_record(self, generation=None) -> _Recording | None:
-        """Transfer all resources together. Only the winner may stop or clean up."""
-        with self._rec_claim:
-            if generation is not None and generation != self._rec_gen:
-                return None
-            session = self._session
-            if session is not None:
-                if session.recognition and SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
-                    print("\r\033[K", end="", file=sys.__stderr__, flush=True)
-                self._session = None
-                self.recording = self.wake_rec = False
-                self._rec_key = self._rec_mode = None
-            return session
+    def _drain_requests(self) -> None:
+        self._reap_processing()
+        while not self._stop_event.is_set():
+            try:
+                event = self.requests.get_nowait()
+            except queue.Empty:
+                return
+            if event.generation != self.view.generation:
+                continue
+            if isinstance(event, Stop):
+                self._finish_record(generation=event.generation, reason=event.reason)
+            elif not self.view.busy:
+                if isinstance(event, WakeStart):
+                    self._start_record(wake=True, autosend=event.autosend, realtime=event.realtime)
+                elif isinstance(event, Paste):
+                    self._manual.submit(self._paste, event.enter)
+
+    def _take_record(self) -> _Recording | None:
+        session, self._session = self._session, None
+        if session is not None:
+            # A release still pending when silence/timeout wins belongs
+            # to this cycle. It must not become a fresh tap after delivery.
+            for code in list(self._key_down):
+                bind = self._binding_for(code)
+                if bind and bind["key"] == session.key:
+                    self._key_down.pop(code)
+                    self._pending_hold.pop(code, None)
+                    self._hold_fired.discard(code)
+                    self._ignored_down.add(code)
+            self.view = replace(self.view, phase="finalizing")
+        return session
 
     def _finish_record(self, *, generation=None, reason=None, autosend=False) -> None:
-        if self._live is not None:
-            if generation is None or generation == self._rec_gen:
-                self._live.stop()
+        if generation is not None and generation != self.view.generation:
             return
-        session = self._claim_record(generation)
+        if self._live is not None:
+            self._live.stop()
+            return
+        session = self._take_record()
         if session is None:
             return
         duration = time.monotonic() - session.started
-        from_wake = session.trigger == "wake"
-        playback = session.trigger == "playback"
-        was_key, was_mode = session.key, session.mode
-        reason = reason or ("release" if was_mode == "hold" else was_mode)
+        reason = reason or ("release" if session.mode == "hold" else session.mode)
         session.trace(f"stop reason={reason}")
-        wav = session.directory / "rec.wav"
-        outcome = "error"
-        delivery = "skipped"
         try:
-            stop_recording(session.proc)
+            stopped = self._finalizer.submit(self._stop_recorder, session)
+        except Exception:
+            self._notice("Could not schedule recorder stop")
+            self._cancel(session)
+            self.view = CaptureView(self.view.generation)
+            self._publish("error")
+            return
+        session = replace(session, autosend=session.autosend or autosend)
+        self._finalizing = _Finalizing(session, duration, stopped)
+        self._publish("processing")
+
+    def _publish(self, outcome: str) -> None:
+        depth = len(self._jobs)
+        # A state transition clears capture metadata in logstate. Completions
+        # during another capture must update only the independent counters.
+        fields = {} if self.view.recording else {
+            "state": "processing" if depth or self._finalizing else outcome
+        }
+        _write_state(capture=self.view.phase, processing_active=int(bool(depth)),
+                     queue_depth=depth, queued_jobs=max(0, depth - 1), **fields)
+
+    def _reap_processing(self) -> None:
+        outcome = None
+        while self._jobs and self._jobs[0][1].done():
+            session, future = self._jobs.popleft()
+            if session.trigger == "playback":
+                self._playback_ready_at = time.time()
+            try:
+                outcome = "idle" if future.cancelled() else future.result()
+            except Exception as exc:
+                _log(f"record processing failed: {type(exc).__name__}")
+                outcome = "error"
+        pending = self._finalizing
+        if pending and pending.stopped.done():
+            session = pending.session
+            self._finalizing = None
+            if self._stop_event.is_set():
+                self._cleanup(session)
+                outcome = "idle"
+            else:
+                try:
+                    pending.stopped.result()
+                    future = self._stt.submit(self._process, session, pending.duration)
+                except Exception as exc:
+                    session.trace(f"handoff_error={type(exc).__name__}")
+                    try:
+                        self._recover(session)
+                    finally:
+                        self._cleanup(session)
+                    outcome = "error"
+                else:
+                    self._jobs.append((session, future))
+                    outcome = "processing"
+            self.view = CaptureView(self.view.generation)
+        if outcome is not None:
+            self._publish(outcome)
+
+    @staticmethod
+    def _cleanup(session: _Recording) -> None:
+        try:
             if session.output:
                 session.output.close()
+            if session.recognition:
+                session.recognition.cancel()
+            shutil.rmtree(session.directory)
+        except OSError as exc:
+            session.trace(f"cleanup_error={type(exc).__name__}")
+        finally:
+            try:
+                session.lock.close()
+            except OSError as exc:
+                session.trace(f"lock_error={type(exc).__name__}")
+
+    def _recover(self, session: _Recording) -> None:
+        try:
+            saved = save_failed(session.directory / "rec.wav")
+        except Exception as exc:
+            session.trace(f"recovery_error={type(exc).__name__}")
+            saved = None
+        if saved:
+            session.trace("retry_saved")
+            self._notice("Recording kept, run `shipboard retry`")
+        else:
+            self._notice("Could not save failed recording")
+
+    def _process(self, session: _Recording, duration: float) -> str:
+        from_wake = session.trigger == "wake"
+        was_key, was_mode = session.key, session.mode
+        wav = session.directory / "rec.wav"
+        outcome, delivery = "error", "skipped"
+        try:
+            if self._stop_event.is_set():
+                outcome = "cancelled"
+                return "idle"
             if duration < MIN_RECORDING:
                 outcome = "short"
-                _write_state(state="idle")
-                _notify("shipboard", "Recording too short")
-                return
+                self._notice("Recording too short")
+                return "idle"
             if not wav.is_file() or wav.stat().st_size == 0:
                 outcome = "empty"
-                _write_state(state="error")
-                _notify("shipboard", "Error: empty recording file")
-                return
+                self._notice("Error: empty recording file")
+                return "error"
             if KEEP_AUDIO_DIR is not None:
-                KEEP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy(wav, KEEP_AUDIO_DIR / f"rec-{int(time.time())}.wav")
+                try:
+                    KEEP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(wav, KEEP_AUDIO_DIR / f"rec-{session.id}.wav")
+                except Exception as exc:
+                    session.trace(f"archive_error={type(exc).__name__}")
+                    self._notice("Could not archive recording")
             # Provenance: say WHAT started this recording and HOW LONG it ran,
             # so a late finish (e.g. a forgotten toggle hitting max_hold)
             # never shows up as an unexplained "Processing speech...".
@@ -468,87 +600,61 @@ class _Daemon:
                 trig += f", hit max_hold {MAX_HOLD:g}s"
             else:
                 trig += f", {duration:.0f}s"
-            _notify("shipboard", f"Processing speech... ({trig})")
-            _write_state(state="processing")
+            self._notice(f"Processing speech... ({trig})")
             session.trace("processing")
-            try:
-                if session.recognition:
-                    if session.proc.error or session.proc.poll() is None:
-                        raise RuntimeError("Incomplete PCM capture")
-                    text = session.recognition.finish()
-                    with self._rec_claim:
-                        if self._closing:
-                            return
-                        if session.output:
-                            sent = session.output.finish(text, BOTH_SEND_ENTER)
-                            outcome = "ok"
-                            delivery = "sent" if sent else "copied"
-                            _write_state(state=delivery)
-                            _notify("shipboard", "Real-time dictation complete" if sent else
-                                    "Check the draft. Full transcript copied without submitting.")
-                            return
-                        _, preview = copy_transcript(text)
-                elif playback:
-                    _, preview = _transcribe_copy(wav, language=LIVE_LANGUAGE)
-                else:
-                    _, preview = _transcribe_copy(wav)
-                outcome = "ok"
-                delivery = "copied"
-            except RuntimeError as exc:
-                outcome = "no_speech" if str(exc) == "Nothing recognized" else "stt_error"
-                if isinstance(exc, ClipboardError):
-                    outcome, delivery = "ok", "copy_error"
-                msg = str(exc)
-                if msg != "Nothing recognized":
-                    # On recognition failure keep the audio so the
-                    # words are not lost (the temp dir is removed below).
-                    saved = save_failed(wav)
-                    if saved is not None:
-                        session.trace("retry_saved")
-                        msg += " — recording kept, run `shipboard retry`"
-                _write_state(
-                    state="idle" if str(exc) == "Nothing recognized" else "error",
-                )
-                _notify("shipboard", msg)
-                return
-            if self._closing:
-                delivery = "cancelled"
-                return
-            if session.autosend or autosend:
-                if from_wake:
-                    with self._rec_claim:
-                        if self._closing:
-                            delivery = "cancelled"
-                        else:
-                            self._inject_q.put((BOTH_SEND_ENTER, session))
-                            delivery = "queued"
-                    return
-                try:
-                    send_keys(enter=BOTH_SEND_ENTER)
-                    delivery = "sent"
-                except Exception as exc:
-                    delivery = "send_error"
-                    _write_state(state="error")
-                    _notify("shipboard", f"Copied, but not sent: {exc}")
-                    return
-                _write_state(state="sent")
-                _notify("shipboard", f"Sent: {preview}")
-            else:
-                _write_state(state="copied")
-                _notify("shipboard", f"Copied: {preview}")
-        finally:
-            if session.output:
-                session.output.close()
+            if self._stop_event.is_set():
+                raise CancelledError
             if session.recognition:
-                session.recognition.cancel()
-            shutil.rmtree(session.directory, ignore_errors=True)
-            if delivery != "queued":
-                session.trace(f"complete processing={outcome} delivery={delivery}")
-                session.lock.close()
-            if playback:
-                # evdev timestamps use CLOCK_REALTIME by default. A press queued
-                # during synchronous inference must not start a later recording.
-                self._playback_ready_at = time.time()
+                if session.proc.error or session.proc.poll() is None:
+                    raise RuntimeError("Incomplete PCM capture")
+                text = session.recognition.finish()
+                if self._stop_event.is_set():
+                    raise CancelledError
+                if session.output:
+                    sent = session.output.finish(text, session.enter)
+                    outcome = "ok"
+                    delivery = "sent" if sent else "copied"
+                    self._notice("Real-time dictation complete" if sent else
+                                 "Check the draft. Full transcript copied without submitting.")
+                    return delivery
+                text = prepare_transcript(text)
+            else:
+                text = transcribe_text(wav, language=session.language)
+            outcome = "ok"
+            with delivery_lock(LOCK_PATH, self._stop_event):
+                _, preview = copy_transcript(text, cancel=self._stop_event)
+                delivery = "copied"
+                if session.autosend:
+                    if self._stop_event.is_set():
+                        delivery = "cancelled"
+                        return "idle"
+                    send_keys(enter=session.enter)
+                    delivery = "sent"
+            self._notice("Sent" if from_wake and session.autosend else f"{delivery.title()}: {preview}")
+            return delivery
+        except CancelledError:
+            outcome = delivery = "cancelled"
+            return "idle"
+        except Exception as exc:
+            if delivery == "copied":
+                delivery = "send_error"
+                self._notice("Copied, but not sent")
+            elif str(exc) == "Nothing recognized":
+                outcome = "no_speech"
+                self._notice("Nothing recognized")
+                return "idle"
+            else:
+                if isinstance(exc, ClipboardError):
+                    delivery = "copy_error"
+                    self._notice("Clipboard copy failed")
+                else:
+                    outcome = "stt_error"
+                    self._notice("Speech processing failed")
+                self._recover(session)
+            return "error"
+        finally:
+            self._cleanup(session)
+            session.trace(f"complete processing={outcome} delivery={delivery}")
 
     def _playback_busy(self, event) -> bool:
         bind = self._binding_for(event.code)
@@ -557,10 +663,11 @@ class _Daemon:
             return False
         self._reap_live()
         if self._live is not None and self._live.stopping.is_set():
-            _notify("shipboard", "Finishing live transcription. Press again after it stops.")
+            self._notice("Finishing live transcription. Press again after it stops.")
             return True
-        if self._playback_ready_at and event.timestamp() < self._playback_ready_at:
-            _notify("shipboard", "Pressed during Whisper processing. Press again to start.")
+        if (self._finalizing or any(job.trigger == "playback" for job, _ in self._jobs)
+                or (self._playback_ready_at and event.timestamp() < self._playback_ready_at)):
+            self._notice("Pressed during Whisper processing. Press again to start.")
             return True
         return False
 
@@ -570,63 +677,75 @@ class _Daemon:
         Without this the pw-record child outlives the daemon and keeps the
         microphone open. Safe to call when idle and more than once.
         """
+        if self._stop_event.is_set():
+            return
         self._stop_event.set()
-        getattr(self, "_pending_tap", {}).clear()
-        getattr(self, "_double_tap_consumed", set()).clear()
-        if getattr(self, "_live", None) is not None:
+        self._pending_tap.clear()
+        self._double_tap_consumed.clear()
+        # A successful cancel transfers cleanup back to the owner. Running
+        # futures observe the event and retain responsibility for their WAV.
+        for job, future in self._jobs:
+            if future.cancel():
+                self._cleanup(job)
+        if self._live is not None:
             self._live.stop(cancel=True)
-            self._live.join(timeout=2)
-            self._live = None
-        with self._rec_claim:
-            self._closing = True
-        session = self._claim_record()
+            self._live.join()
+            self._reap_live()
+        session = self._take_record()
         if session:
             self._cancel(session)
-        self._drain_injections(cancel=True)
-        if getattr(self, "_engine", None):
+        for reader in self._readers:
+            reader.join()
+        self._finalizer.shutdown(wait=True)
+        self._reap_processing()
+        self._stt.shutdown(wait=True)
+        if self._engine:
             self._engine.close()
+        self._manual.shutdown(wait=True, cancel_futures=True)
+        self._reap_processing()
+        self._notices.shutdown(wait=True)
+        self.view = CaptureView(self.view.generation, "closed")
+        self._publish("idle")
 
     @staticmethod
-    def _cancel(session: _Recording) -> None:
-        session.trace("stop reason=cancel")
+    def _stop_recorder(session: _Recording) -> None:
         try:
             stop_recording(session.proc)
         except Exception as exc:
             session.trace(f"stop_error={type(exc).__name__}")
+            try:
+                session.proc.kill()
+            except ProcessLookupError:
+                pass
+            session.proc.wait()
+            raise
+        if session.recognition:
+            session.recognition.end_input()
+
+    def _cancel(self, session: _Recording) -> None:
+        session.trace("stop reason=cancel")
+        if session.recognition:
+            session.recognition.cancel()
+        try:
+            self._stop_recorder(session)
+        except Exception as exc:
+            session.trace(f"cancel_error={type(exc).__name__}")
         finally:
-            if session.output:
-                session.output.close()
-            if session.recognition:
-                session.recognition.cancel()
-            shutil.rmtree(session.directory, ignore_errors=True)
-            session.lock.close()
+            self._cleanup(session)
             session.trace("complete processing=cancelled delivery=skipped")
 
-    def _drain_injections(self, *, cancel=False) -> None:
-        while True:
-            try:
-                enter, session = self._inject_q.get_nowait()
-            except queue.Empty:
-                return
-            delivery = "cancelled"
-            try:
-                if not cancel:
-                    send_keys(enter=enter)
-                    delivery = "sent"
-                    if session:
-                        _write_state(state="sent")
-                        _notify("shipboard", "Sent")
-            except Exception as exc:
-                delivery = "send_error"
-                _write_state(state="error")
-                _notify("shipboard", f"Failed to send: {exc}")
-            finally:
-                if session:
-                    session.trace(f"complete processing=ok delivery={delivery}")
-                    session.lock.close()
+    def _paste(self, enter: bool) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            manual_paste(LOCK_PATH, send_keys, enter=enter, cancel=self._stop_event)
+        except CancelledError:
+            return
+        except Exception as exc:
+            self._notice(f"Failed to send: {exc}")
 
     def _do_action(self, action: str, key: str, mode: str) -> None:
-        if not action:
+        if not action or self._stop_event.is_set():
             return
         if action == "playback":
             # Never start the microphone silence watcher for an output monitor.
@@ -636,18 +755,14 @@ class _Daemon:
             self._start_live(key, mode, paste=action == "live_paste")
             return
         if action == "paste":
-            try:
-                send_keys(enter=SEND_ENTER)
-                _log(f"paste action key={key} mode={mode}")
-            except Exception as exc:
-                _notify("shipboard", f"Failed to send: {exc}")
+            self._manual.submit(self._paste, SEND_ENTER)
             return
         if action in ("record", "record_send", "realtime_send"):
             # toggle/tap/hold share same start; autosend differs
             autosend = (action == "record_send")
-            if self.recording:
+            if self.view.recording:
                 # if same key toggles, finish; else ignore if another recording active
-                if self._rec_key == key and not self._stop_blocked():
+                if self.view.key == key and not self._stop_blocked():
                     self._finish_record(autosend=autosend)
                 return
             options = {"realtime": True} if action == "realtime_send" else {}
@@ -658,10 +773,14 @@ class _Daemon:
                 # auto-finish after silence instead of hanging till max_hold
                 # and surfacing minutes later as an unexplained notification.
                 if mode in ("tap", "toggle") and TAP_STOP_SILENCE > 0:
-                    threading.Thread(target=self._tap_silence_watch,
-                                     args=(self._rec_gen,),
-                                     name="tap-silence", daemon=True).start()
+                    self._start_reader("tap-silence", self._tap_silence_watch, self.view.generation)
             return
+
+    def _start_reader(self, name, target, *args):
+        self._readers = [reader for reader in self._readers if reader.is_alive()]
+        reader = threading.Thread(name=name, target=target, args=args, daemon=True)
+        reader.start()
+        self._readers.append(reader)
 
     def _tap_silence_watch(self, gen: int | None = None) -> None:
         """Auto-stop a tap/toggle-started recording once speech goes quiet.
@@ -672,7 +791,15 @@ class _Daemon:
         previous cycle must never stop the next one.
         """
         if gen is None:
-            gen = self._rec_gen
+            gen = self.view.generation
+
+        def active():
+            view = self.view
+            return (view.generation == gen and view.phase == "recording"
+                    and view.trigger == "key" and view.mode in ("tap", "toggle"))
+
+        if not active():
+            return
         cmd = ["pw-cat", "--record", "--rate", str(RATE), "--channels",
                str(CHANNELS), "--format", "s16", "--raw", "-"]
         if RECORD_TARGET:
@@ -684,24 +811,23 @@ class _Daemon:
         except (OSError, RuntimeError) as exc:
             _log(f"tap silence: pw-cat failed ({exc}) — auto-stop off")
             return
-        timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
-                             _WAKE_SILENCE_RMS, speech_ends_grace=True)
         try:
+            timer = SilenceTimer(time.monotonic(), TAP_START_GRACE, TAP_STOP_SILENCE,
+                                 _WAKE_SILENCE_RMS, speech_ends_grace=True)
             try:
                 vad = new_vad()
             except RuntimeError as exc:
                 _log(f"tap silence: {exc} — auto-stop off")
                 return
-            while (self.recording and gen == self._rec_gen
-                   and self._rec_mode in ("tap", "toggle")):
+            while active():
                 if meter_queue:
                     try:
                         raw = meter_queue.get(timeout=.2)
                     except queue.Empty:
                         continue
                 else:
-                    raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))
-                if not raw:
+                    raw = _ns.read_frame(proc.stdout, int(RATE * CHANNELS * 2 * 0.08), active)
+                if not raw or not active():
                     break
                 now = time.monotonic()
                 rms = _rms_s16(raw)
@@ -712,17 +838,11 @@ class _Daemon:
                 stop, meter = timer.feed(now, rms, speech)
                 _write_state(meter=meter, gen=gen)
                 if stop:
-                    if (self.recording and gen == self._rec_gen
-                            and self._rec_mode in ("tap", "toggle")):
-                        _log(f"silence stop: {TAP_STOP_SILENCE:.1f}s quiet — finishing")
-                        self._finish_record(generation=gen, reason="silence")
+                    self.requests.put(Stop(gen, "silence"))
                     break
         finally:
-            try:
-                if proc is not None:
-                    proc.terminate()
-            except Exception:
-                pass
+            if proc is not None:
+                _ns.close_stream(proc)
 
     def _debounced(self, code: int, now: float) -> bool:
         """True if this press follows the key's previous event too closely
@@ -744,11 +864,11 @@ class _Daemon:
 
     def _stop_blocked(self) -> bool:
         """A tap/toggle recording that just started can't be key-stopped yet."""
-        if not (STOP_GUARD > 0 and self.recording
-                and self._rec_mode in ("tap", "toggle")):
+        if not (STOP_GUARD > 0 and self.view.recording
+                and self.view.mode in ("tap", "toggle")):
             return False
-        if time.monotonic() - self.rec_t0 < STOP_GUARD:
-            _log(f"stop ignored: pressed {time.monotonic() - self.rec_t0:.2f}s "
+        if time.monotonic() - self.view.started < STOP_GUARD:
+            _log(f"stop ignored: pressed {time.monotonic() - self.view.started:.2f}s "
                  f"after start (stop_guard {STOP_GUARD:g}s)")
             return True
         return False
@@ -763,14 +883,14 @@ class _Daemon:
         window = float(bind.get("double_tap_window",
                                 _DOUBLE_TAP_WINDOW_DEFAULT))
         self._pending_tap[code] = _PendingTap(
-            now + window, bind.copy(), self._rec_gen, self.recording)
+            now + window, bind.copy(), self.view.generation, self.view.recording)
 
     def _expire_pending_taps(self, now: float) -> None:
         for code, pending in list(getattr(self, "_pending_tap", {}).items()):
             # A delayed gesture cannot target a replacement binding or session.
             if (pending.binding != self._binding_for(code)
-                    or pending.generation != self._rec_gen
-                    or pending.recording != self.recording or self._closing):
+                    or pending.generation != self.view.generation
+                    or pending.recording != self.view.recording or self._stop_event.is_set()):
                 self._clear_pending_tap(code)
                 continue
             if now < pending.deadline:
@@ -781,9 +901,9 @@ class _Daemon:
             if not tap:
                 continue
             try:
-                if tap == "paste" or not self.recording:
+                if tap == "paste" or not self.view.recording:
                     self._do_action(tap, bind["key"], "tap")
-                elif (self._rec_key == bind["key"] and self._rec_mode == "tap"
+                elif (self.view.key == bind["key"] and self.view.mode == "tap"
                       and not self._stop_blocked()):
                     self._finish_record(generation=pending.generation)
             except Exception as exc:
@@ -810,7 +930,7 @@ class _Daemon:
                 self._hold_fired.add(code)
                 key = bind["key"]
                 # if not already recording, start hold recording
-                if not self.recording:
+                if not self.view.recording:
                     try:
                         self._do_action(hold, key, "hold")
                     except Exception as exc:
@@ -840,8 +960,8 @@ class _Daemon:
         if ((key or "").lower() == "rightalt"
                 and any(action in ("record", "record_send", "realtime_send")
                         for action in (toggle or tap, hold, double_tap))
-                and getattr(self, "wake_rec", False)):
-            generation = self._rec_gen
+                and self.view.wake_started is not None):
+            generation = self.view.generation
             self._ignored_down.add(code)
             self._key_down.pop(code, None)
             self._pending_hold.pop(code, None)
@@ -856,19 +976,19 @@ class _Daemon:
         # toggle path: press toggles recording
         if toggle:
             # if already recording from this key in toggle mode -> stop
-            if self.recording and self._rec_key == key and self._rec_mode == "toggle":
+            if self.view.recording and self.view.key == key and self.view.mode == "toggle":
                 if not self._stop_blocked():
                     self._finish_record()
                 return
             # if not recording, decide if this is hold vs toggle based on pending hold
             # need to defer: if hold also present, don't start toggle immediately; wait for threshold
-            if hold and not self.recording:
+            if hold and not self.view.recording:
                 # defer toggle/hold decision: set pending deadline
                 self._key_down[code] = time.monotonic()
                 self._pending_hold[code] = time.monotonic() + thr
                 return
             # no hold, immediate toggle start
-            if not self.recording:
+            if not self.view.recording:
                 self._do_action(toggle, key, "toggle")
             return
         # second short press inside the window -> double tap, on press.
@@ -882,10 +1002,10 @@ class _Daemon:
             consumed.add(code)
             self._pending_hold.pop(code, None)
             # Same toggle lifecycle as a press on a `toggle` binding.
-            if self.recording and self._rec_key == key and self._rec_mode == "toggle":
+            if self.view.recording and self.view.key == key and self.view.mode == "toggle":
                 if not self._stop_blocked():
                     self._finish_record(generation=gesture.generation)
-            elif not self.recording:
+            elif not self.view.recording:
                 self._do_action(double_tap, key, "toggle")
             return
         if hold or tap or double_tap:
@@ -917,7 +1037,7 @@ class _Daemon:
         if fired:
             self._hold_fired.discard(code)
             # hold was active, release finishes recording
-            if self.recording and self._rec_key == key and self._rec_mode == "hold":
+            if self.view.recording and self.view.key == key and self.view.mode == "hold":
                 self._finish_record()
             return
         # hold not yet fired
@@ -941,50 +1061,39 @@ class _Daemon:
                 self._do_action(tap, key, "tap")
             return
         if tap:
-            if self.recording and self._rec_key == key and self._rec_mode == "tap":
+            if self.view.recording and self.view.key == key and self.view.mode == "tap":
                 if not self._stop_blocked():
                     self._finish_record()
                 return
-            if not self.recording:
+            if tap == "paste" or not self.view.recording:
                 self._do_action(tap, key, "tap")
             return
-
-    # (legacy shims removed — see _on_key_press/_on_key_release)
 
     def run(self) -> None:
         import evdev
 
         _write_state(state="running", pid=os.getpid())
         if WAKEWORD_ENABLED:
-            threading.Thread(
-                target=_wake_listen, args=(self, self._stop_event), daemon=True
-            ).start()
+            self._start_reader("wake-listener", _wake_listen, self, self._stop_event)
         devices = _watch_devices()
         if not devices and KEY_BINDINGS:
             hint = _input_access_issue()
             msg = "Daemon: trigger keys not found on evdev (wake words still on)"
             if hint:
                 msg += f"\n{hint}"
-            _notify("shipboard", msg)
+            self._notice(msg)
             if hint:
                 print(f"shipboard: {hint}", file=sys.stderr)
-        # build code map
-        code_map = {}
-        for b in KEY_BINDINGS:
-            try:
-                code_map[_key_code(b["key"])] = b
-            except SystemExit:
-                pass
         rescan_at = time.monotonic() + _RESCAN_INTERVAL
-        while True:
+        while not self.exit_requested:
             now = time.monotonic()
-            self._drain_injections()
+            self._drain_requests()
             self._reap_live()
             # hold threshold expiry and deferred single-tap deadlines
             self._expire_pending_holds(now, devices)
             self._expire_pending_taps(now)
-            generation = self._rec_gen
-            if self.recording and now - self.rec_t0 > MAX_HOLD:
+            generation = self.view.generation
+            if self.view.recording and now - self.view.started > MAX_HOLD:
                 try:
                     self._finish_record(generation=generation, reason="max_hold")
                 except Exception as exc:
@@ -1001,7 +1110,7 @@ class _Daemon:
                          + ", ".join(f"{d.path} ({d.name})" for d in fresh))
                     devices.extend(fresh)
             if not devices:
-                time.sleep(self._gesture_timeout(time.monotonic(), 0.5))
+                time.sleep(0.05)
                 continue
             timeout = self._gesture_timeout(time.monotonic(), 0.05)
             r, _, _ = select.select(devices, [], [], timeout)
@@ -1016,7 +1125,7 @@ class _Daemon:
                         if event.value == 2:  # auto-repeat
                             continue
                         code = event.code
-                        if code not in code_map and code not in self._key_down and code not in self._hold_fired:
+                        if code not in self._code_to_bind and code not in self._key_down and code not in self._hold_fired:
                             continue
                         try:
                             if event.value == 1:
@@ -1029,14 +1138,14 @@ class _Daemon:
                                 if self._debounced(code, event.timestamp()):
                                     continue
                                 self._key_down.setdefault(code, now)
-                                if code_map.get(code, {}).get("double_tap"):
+                                if self._code_to_bind.get(code, {}).get("double_tap"):
                                     self._on_key_press(code, event.timestamp() + offset)
                                 else:
                                     self._on_key_press(code)
                             elif event.value == 0:
                                 if not self._note_release(code, event.timestamp()):
                                     continue
-                                if code_map.get(code, {}).get("double_tap"):
+                                if self._code_to_bind.get(code, {}).get("double_tap"):
                                     self._on_key_release(code, event.timestamp() + offset)
                                 else:
                                     self._on_key_release(code)

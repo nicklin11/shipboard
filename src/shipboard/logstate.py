@@ -47,7 +47,8 @@ def _write_state(**fields: object) -> None:
             _last_sample.clear()
             _snapshot.update(log_path=getattr(sys.stdout, "shipboard_log_path", None),
                              listener="starting" if WAKEWORD_ENABLED else "disabled",
-                             source=RECORD_TARGET or "default", maximum=MAX_HOLD)
+                             source=RECORD_TARGET or "default", maximum=MAX_HOLD,
+                             capture="idle", processing_active=0, queue_depth=0, queued_jobs=0)
         if "state" in fields:
             for key in ("trigger", "started", "meter", "generation"):
                 _snapshot.pop(key, None)
@@ -177,6 +178,12 @@ def _status_main(verbose=False) -> int:
             src = "default (system)"
     print(f"source:    {src}")
     if st:
+        cap = st.get('capture')
+        if cap:
+            print(f"capture:   {cap}")
+        processing = "active" if st.get("processing_active") else "idle"
+        print(f"processing: {processing} | queue depth {st.get('queue_depth', 0)}"
+              f" (queued {st.get('queued_jobs', 0)})")
         print(f"last:      {st.get('state', 'unknown')} @ "
               + time.strftime("%H:%M:%S", time.localtime(st.get("ts", 0))))
     if verbose:

@@ -85,15 +85,18 @@ proc.poll.return_value = 0
 worker = Mock()
 worker.finish.return_value = "final text"
 d._session = daemon._Recording("key", "hold", "rightalt", False, time.monotonic()-5,
-                              proc, tmp, tempfile.TemporaryFile(), "fixture", worker)
+                              proc, tmp, tempfile.TemporaryFile(), "fixture", None, False, worker)
 with (patch.object(daemon, "KEEP_AUDIO_DIR", None), patch.object(daemon, "_notify"),
-      patch.object(daemon, "_transcribe_copy") as whisper, patch.object(daemon, "send_keys") as send,
+      patch.object(daemon, "transcribe_text") as whisper, patch.object(daemon, "send_keys") as send,
       patch.object(daemon, "copy_transcript", return_value=("final text", "10 chars")) as copy):
-    d._finish_record(generation=d._rec_gen + 1)
+    d._finish_record(generation=d.view.generation + 1)
     worker.finish.assert_not_called()
     d._finish_record()
     d._finish_record()
+    from queue_helpers import complete
+    assert complete(d) == "copied"
+    d.shutdown()
     worker.finish.assert_called_once()
-    copy.assert_called_once_with("final text")
+    copy.assert_called_once_with("final text", cancel=d._stop_event)
     whisper.assert_not_called()
     send.assert_not_called()

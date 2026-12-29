@@ -8,6 +8,7 @@ EasyEffects or PipeWire routing changes are involved. Disabled (the default)
 capture is byte-for-byte the previous behaviour.
 """
 import os
+import select
 import shutil
 import subprocess
 from pathlib import Path
@@ -75,12 +76,38 @@ class _Chain:
             except Exception:
                 pass
 
+    def kill(self):
+        for proc in (self._src, self._filt):
+            proc.kill()
+
     def wait(self, timeout=None):
+        self._filt.wait(timeout=timeout)
+        return self._src.wait(timeout=timeout)
+
+
+def close_stream(proc):
+    """The thread that reads a stream also reaps all of its children."""
+    try:
+        proc.terminate()
         try:
-            return self._src.wait(timeout=timeout)
+            proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            self.terminate()
-            return self._src.wait()
+            proc.kill()
+            proc.wait()
+    finally:
+        proc.stdout.close()
+
+
+def read_frame(pipe, size, active):
+    """Read exactly one frame, checking cancellation even on a stalled pipe."""
+    data = bytearray()
+    while len(data) < size and active():
+        if select.select([pipe], [], [], .1)[0]:
+            chunk = os.read(pipe.fileno(), size - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+    return bytes(data)
 
 
 def open_stream(cmd):
@@ -95,7 +122,7 @@ def open_stream(cmd):
             [str(helper), str(config.RATE), config.NS_LEVEL],
             stdin=src.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError as exc:
-        src.terminate()
+        close_stream(src)
         raise RuntimeError("NS: cannot start APM helper") from exc
     src.stdout.close()
     return _Chain(src, filt)

@@ -122,14 +122,12 @@ class DoubleTapTests(unittest.TestCase):
 
         def start(*, key=None, mode=None, autosend=False, **kwargs):
             started.append((key, mode, autosend))
-            d.recording = True
-            d._rec_key, d._rec_mode = key, mode
-            d._rec_t0 = self.clock.now
+            d.view = daemon.CaptureView(1, "recording", "key", self.clock.now, key, mode)
             return True
 
         def finish(*, autosend=False, **kwargs):
             finished.append(autosend)
-            d.recording = False
+            d.view = daemon.CaptureView()
 
         d._start_record = start
         d._finish_record = finish
@@ -142,7 +140,7 @@ class DoubleTapTests(unittest.TestCase):
             self.clock.now = 2.10       # second press inside window
             self.press(d)
             self.assertEqual(started, [("rightalt", "toggle", False)])
-            self.assertTrue(d.recording and d._rec_mode == "toggle")
+            self.assertTrue(d.view.recording and d.view.mode == "toggle")
             self.clock.now = 2.12
             self.release(d)
             # Waiting past the window must not produce a stray single paste.
@@ -157,7 +155,7 @@ class DoubleTapTests(unittest.TestCase):
             self.press(d)
             self.clock.now = 3.12
             self.release(d)
-            self.assertFalse(d.recording)
+            self.assertFalse(d.view.recording)
             self.assertEqual(finished, [False])
             self.assertEqual(len(started), 1)
             send.assert_not_called()
@@ -172,13 +170,12 @@ class DoubleTapTests(unittest.TestCase):
 
         def start(*args, **kwargs):
             starts.append((args, kwargs))
-            d.recording = True
-            d._rec_key, d._rec_mode = "rightalt", "toggle"
+            d.view = daemon.CaptureView(1, "recording", "key", self.clock.now, "rightalt", "toggle")
             return True
 
         d._start_record = start
         d._finish_record = lambda **kwargs: (finishes.append(kwargs),
-                                              setattr(d, "recording", False))
+                                              setattr(d, "view", daemon.CaptureView()))
         self.tap(d, 1.0)
         self.clock.now = 1.10
         self.press(d)
@@ -194,7 +191,7 @@ class DoubleTapTests(unittest.TestCase):
         self.press(d)
         self.clock.now = 2.12
         self.release(d)
-        self.assertFalse(d.recording)
+        self.assertFalse(d.view.recording)
         self.assertEqual(len(finishes), 1)
         self.assertEqual(len(starts), 1)
 
@@ -344,8 +341,7 @@ class DoubleTapTests(unittest.TestCase):
         d._do_action = Mock()
         d._finish_record = Mock()
         self.tap(d, 1.0)
-        d.wake_rec = True
-        d._rec_gen = 7
+        d.view = daemon.CaptureView(7, "recording", "wake")
         self.clock.now = 1.10
         self.press(d)
         d._finish_record.assert_called_once_with(generation=7, reason="wake_key")
@@ -375,7 +371,7 @@ class DoubleTapTests(unittest.TestCase):
         d._expire_pending_holds(self.clock.now, [FakeDevice(True)])
         d._start_record.assert_called_once_with(
             key="rightalt", mode="hold", autosend=False)
-        d.recording, d._rec_key, d._rec_mode = True, "rightalt", "hold"
+        d.view = daemon.CaptureView(1, "recording", "key", 1., "rightalt", "hold")
         self.release(d)
         self.release(d)
         d._finish_record.assert_called_once()
@@ -387,14 +383,15 @@ class DoubleTapTests(unittest.TestCase):
                 with self.subTest(change=change, pair=pair):
                     d = make_daemon(parse_bind())
                     d._do_action = Mock()
-                    d.recording = change == "finished"
+                    if change == "finished":
+                        d.view = daemon.CaptureView(0, "recording")
                     self.tap(d, 1.)
                     if change == "binding":
                         d._binding_for(CODE)["tap"] = "record_send"
                     elif change == "generation":
-                        d._rec_gen += 1
+                        d.view = daemon.CaptureView(1)
                     else:
-                        d.recording = False
+                        d.view = daemon.CaptureView()
                     if pair:
                         self.clock.now = 1.12
                         self.press(d)
@@ -404,8 +401,7 @@ class DoubleTapTests(unittest.TestCase):
 
     def test_deferred_playback_tap_stops_only_its_session(self):
         d = make_daemon(parse_bind(hold="", tap="playback"))
-        d.recording, d._rec_key, d._rec_mode = True, "rightalt", "tap"
-        d._rec_gen = 4
+        d.view = daemon.CaptureView(4, "recording", "key", 0., "rightalt", "tap")
         d._finish_record = Mock()
         d._do_action = Mock()
         with patch.object(daemon, "STOP_GUARD", 0):

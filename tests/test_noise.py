@@ -40,9 +40,7 @@ with tempfile.TemporaryDirectory() as directory, patch.multiple(
             assert chain.wait(timeout=3) == 0
             assert chain.stdout.read() == pcm
         finally:
-            chain.terminate()
-            chain.stdout.close()
-            chain._filt.wait(timeout=3)
+            ns.close_stream(chain)
     # Level validation is strict: a typo must not silently pick a level.
     with patch.object(ns.config, "NS_LEVEL", "loud"):
         try:
