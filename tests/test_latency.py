@@ -1,5 +1,7 @@
 """Replay early edits and commit-only events without a model or desktop."""
 import json
+import os
+import runpy
 import sys
 from itertools import count
 from pathlib import Path
@@ -95,3 +97,21 @@ with patch.dict(sys.modules, numpy=MagicMock()):
     assert worker.finish() == "last word"
 assert seen == ["draft", "", "first", "first again", "first second", "corrected", "", "last word"]
 model.finish.assert_called_once()
+
+# Offscreen Qt does not isolate a separate Wayland input-method socket.
+
+qt = MagicMock()
+qt.QPlainTextEdit = object
+with patch.dict(sys.modules, {"PyQt6.QtCore": qt, "PyQt6.QtWidgets": qt}):
+    replay = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                "contrib/tinyasr/latency.py"))["replay"]
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime.ime, "connect", side_effect=AssertionError("Desktop IME")),
+      patch.object(realtime, "focus", return_value=(1, 1)),
+      patch.object(realtime, "Editor") as editor,
+      patch.object(realtime, "copy_to_clipboard"),
+      patch.object(tinyasr, "Recognition") as recognition,
+      patch("time.sleep")):
+    recognition.return_value.finish.return_value = "result"
+    replay(Mock(), Mock(), b"")
+    editor.return_value.replace.assert_called_once_with("", "result")

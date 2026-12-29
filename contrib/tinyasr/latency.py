@@ -32,6 +32,7 @@ class Editor(QPlainTextEdit):
             self.trace.mark("pixels", self.output.seq)
 
 
+@patch.dict(os.environ, SHIPBOARD_REALTIME_IME="0")
 def replay(engine, editor, pcm):
     trace = editor.trace
     out = editor.output = realtime.Output()
@@ -48,7 +49,8 @@ def replay(engine, editor, pcm):
             deadline += len(frame) / 32000
             time.sleep(max(0, deadline - time.monotonic()))
     trace.mark("release")
-    assert out.finish(worker.finish(), False)
+    if not out.finish(worker.finish(), False):
+        raise RuntimeError("Offscreen final edit failed")
     trace.mark("complete")
 
 
