@@ -41,11 +41,25 @@ class Output:
         self.worker = None
         self.closed = False
 
-    def submit(self, draft):
+        self.timing = None
+        self.pending_seq = self.seq = 0
+
+    def _mark(self, stage):
+        if self.timing:
+            self.timing.mark(stage, self.seq)
+
+    def submit(self, draft, seq=0):
         # A slow clipboard must never block the native decoder or its PCM queue.
         with self.condition:
             if self.closed:
+                if self.timing:
+                    self.timing.mark("skip_closed", seq)
                 return
+            if self.timing:
+                if self.pending is not None:
+                    self.timing.mark("coalesced", self.pending_seq)
+                self.timing.mark("submitted", seq)
+            self.pending_seq = seq
             self.pending = draft
             if self.worker is None:
                 self.worker = threading.Thread(target=self._run, daemon=True,
@@ -59,11 +73,15 @@ class Output:
                 self.condition.wait_for(lambda: self.closed or self.pending is not None)
                 if self.closed:
                     return
+                self.seq = self.pending_seq
                 draft, self.pending = self.pending, None
+            self._mark("preview")
             self.preview(draft)
 
     def close(self):
         with self.condition:
+            if self.timing and not self.closed and self.pending is not None:
+                self.timing.mark("skip_closing", self.pending_seq)
             self.closed = True
             self.condition.notify()
         if self.worker:
@@ -71,25 +89,35 @@ class Output:
 
     def append(self, text, enter):
         if self.blocked or DRY_RUN:
+            self._mark("blocked" if self.blocked else "dry_run")
             return False
         if not text.startswith(self.written):
+            self._mark("prefix_mismatch")
             # A temporary revision may settle back on the pasted prefix.
             return False
         suffix = text[len(self.written):]
         if not suffix:
+            self._mark("unchanged")
             return False
         try:
             if focus() != self.target:
+                self._mark("focus_changed")
                 self.blocked = True
                 return False
+            self._mark("copy")
             copy_to_clipboard(suffix)
+            self._mark("copied")
             if focus() != self.target:
+                self._mark("focus_changed")
                 self.blocked = True
                 return False
+            self._mark("paste")
             send_keys(enter=enter)
+            self._mark("injected")
             self.written = text
             return True
         except Exception:
+            self._mark("output_error")
             # Delivery may already have happened. Never retry an uncertain paste.
             self.blocked = True
             return False
@@ -105,10 +133,18 @@ class Output:
             stable = common.rsplit(" ", tail)[0].rstrip(".,!?:;…")
             if len(stable) > len(self.written):
                 self.append(stable, False)
+            else:
+                self._mark("no_growth")
+        else:
+            self._mark("withheld")
         self.previous = text
 
     def finish(self, text, enter):
+        if self.timing:
+            self.timing.mark("drain")
         self.close()
+        self.seq = 0
+        self._mark("final")
         text = clean(text)
         if not text:
             raise RuntimeError("Nothing recognized")
@@ -116,5 +152,7 @@ class Output:
         if sent:
             time.sleep(0.1)  # let the application read the last clipboard fragment
         if not DRY_RUN:
+            self._mark("final_copy")
             copy_to_clipboard(text)
+            self._mark("final_copied")
         return sent

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import IO
 from uuid import uuid4
 
+from . import latency
 from .actions import _notify, send_keys
 from .audio import start_recording, stop_recording
 from .failed import save_failed
@@ -250,6 +251,7 @@ class _Recording:
     enter: bool
     recognition: Recognition | None = None
     output: Output | None = None
+    timing: latency.Trace | None = None
 
     def trace(self, event: str) -> None:
         elapsed = time.monotonic() - self.started
@@ -329,11 +331,17 @@ class _Daemon:
     def _start_record(self, key: str | None = None, mode: str | None = None,
                       notify_label: str | None = None, *, playback: bool = False,
                       wake: bool = False, autosend: bool = False, realtime: bool = False) -> bool:
+        session_id = uuid4().hex
+        timing = latency.enabled(session_id)
         if self.view.busy or self._stop_event.is_set():
+            if timing:
+                timing.mark("reject_shutdown" if self._stop_event.is_set() else "reject_busy")
             return False
         # Only the owner admits captures. The sole recording/finalizing
         # session reserves one slot until it enters the FIFO.
         if len(self._jobs) >= STT_QUEUE_MAX:
+            if timing:
+                timing.mark("reject_full")
             self._notice("STT queue full — recording not started")
             return False
         # Acquire lock + tmp dir + recorder as one unit: on ANY failure
@@ -355,22 +363,32 @@ class _Daemon:
             except OSError:
                 lock_fh.close()
                 lock_fh = None
+                if timing:
+                    timing.mark("reject_lock")
                 self._notice("Recording busy — try again after delivery")
                 return False
             output = Output() if realtime else None
+            if output:
+                output.timing = timing
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
             if not playback and getattr(self, "_engine", None):
                 def preview(text):
                     current = self._session
                     if not current or current.recognition is not recognition or self._stop_event.is_set():
+                        if timing:
+                            timing.mark("skip_inactive", recognition.seq)
                         return
                     if output:
-                        output.submit(text)
+                        if timing:
+                            output.submit(text, recognition.seq)
+                        else:
+                            output.submit(text)
                     if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
                         print("\r\033[K" + text[-72:], end="", file=sys.__stderr__, flush=True)
 
                 recognition = Recognition(self._engine, preview)
+                recognition.timing = timing
                 recognition.start()
                 proc = start_recording(wav, recognition)
             else:
@@ -378,6 +396,8 @@ class _Daemon:
         except Exception as exc:
             if recognition:
                 recognition.cancel()
+            if timing:
+                timing.mark("reject_start")
             _log(f"record start failed: {type(exc).__name__}")
             if lock_fh is not None:
                 try:
@@ -391,8 +411,10 @@ class _Daemon:
 
         trigger = "wake" if wake else "playback" if playback else "key"
         session = _Recording(trigger, mode or ("realtime_send" if realtime else "record_send" if autosend else "record"),
-                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex,
-                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output)
+                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, session_id,
+                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output, timing)
+        if timing:
+            timing.mark("admitted")
         self._session = session
         generation = self.view.generation + 1
         self.view = CaptureView(generation, "recording", trigger, session.started, key, mode)
@@ -474,6 +496,8 @@ class _Daemon:
         session = self._take_record()
         if session is None:
             return
+        if session.timing:
+            session.timing.mark("release")
         duration = time.monotonic() - session.started
         reason = reason or ("release" if session.mode == "hold" else session.mode)
         session.trace(f"stop reason={reason}")
@@ -520,6 +544,8 @@ class _Daemon:
             else:
                 try:
                     pending.stopped.result()
+                    if session.timing:
+                        session.timing.mark("queued")
                     future = self._stt.submit(self._process, session, pending.duration)
                 except Exception as exc:
                     session.trace(f"handoff_error={type(exc).__name__}")
@@ -564,6 +590,8 @@ class _Daemon:
             self._notice("Could not save failed recording")
 
     def _process(self, session: _Recording, duration: float) -> str:
+        if session.timing:
+            session.timing.mark("processing")
         from_wake = session.trigger == "wake"
         was_key, was_mode = session.key, session.mode
         wav = session.directory / "rec.wav"
@@ -654,6 +682,8 @@ class _Daemon:
             return "error"
         finally:
             self._cleanup(session)
+            if session.timing:
+                session.timing.mark("complete")
             session.trace(f"complete processing={outcome} delivery={delivery}")
 
     def _playback_busy(self, event) -> bool:

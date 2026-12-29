@@ -55,22 +55,35 @@ class Stream:
         self.model = model
         self.session = session
         self.words = []
+        self.timing = None
+        self.seq = 0
 
     def update(self, pcm=None, *, floating=False):
         if pcm is None:
+            if self.timing:
+                self.timing.mark("finish", self.seq)
             data = self.model.finish(self.session)
         else:
             import numpy as np
             samples = np.frombuffer(pcm, dtype="<f4" if floating else "<i2")
             if not floating:
                 samples = samples.astype(np.float32) * (1 / 32768)
+            if self.timing:
+                self.timing.mark("push", self.seq)
             data = self.model.push(self.session, samples.ctypes.data, samples.size)
+        if self.timing:
+            self.timing.mark("finished" if pcm is None else "pushed", self.seq)
         if not data:
             raise RuntimeError("TinyASR decode failed")
         draft = []
         for event in json.loads(data):
+            if self.timing:
+                kind = event["type"]
+                self.timing.mark(kind if kind in ("partial", "replace", "commit") else "other", self.seq)
             if event["type"] == "partial":
                 draft = event["open"] + event["tail"]
+                if self.timing and not draft:
+                    self.timing.mark("empty_partial", self.seq)
             elif event["type"] in ("commit", "replace"):
                 if event["type"] == "replace":
                     self.words.clear()
@@ -117,18 +130,29 @@ class Recognition(threading.Thread):
         self.error = None
         self.text = ""
         self.input_closed = False
+        self.timing = None
+        self.captured = self.seq = 0
 
     def feed(self, pcm):
         if not self.cancelled.is_set():
             try:
+                if self.timing:
+                    self.captured += 1
+                    self.timing.mark("capture", self.captured)
                 self.frames.put_nowait(pcm)
             except queue.Full:
+                if self.timing:
+                    self.timing.mark("overflow", self.captured)
                 self.error = "TinyASR fell behind capture"
                 self.cancelled.set()
 
     def run(self):
         try:
+            if self.timing:
+                self.timing.mark("lock_wait")
             with self.engine.lock:
+                if self.timing:
+                    self.timing.mark("locked")
                 if self.engine.closed.is_set():
                     self.cancelled.set()
                 if self.cancelled.is_set():
@@ -136,14 +160,22 @@ class Recognition(threading.Thread):
                 if self.engine.model is None:
                     self.engine.model = Model(self.engine.root)
                 with self.engine.model.session(self.engine.language) as stream:
+                    if self.timing:
+                        stream.timing = self.timing
                     while not self.cancelled.is_set():
                         pcm = self.frames.get()
                         if self.cancelled.is_set():
                             break
+                        if self.timing:
+                            self.seq += 1
+                            stream.seq = self.seq
+                            self.timing.mark("eof" if pcm is None else "dequeue", self.seq)
                         if pcm is None:
                             self.text = stream.update()
                             break
                         draft = stream.update(pcm)
+                        if self.timing:
+                            self.timing.mark("emit" if draft else "no_draft", self.seq)
                         if draft and not self.cancelled.is_set():
                             self.preview(draft)
         except Exception as exc:
