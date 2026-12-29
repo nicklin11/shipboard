@@ -95,7 +95,7 @@ class DoubleTapTests(unittest.TestCase):
         d._do_action = Mock()
         self.tap(d, 1.0)  # release at 1.03 -> deadline 1.23
         d._do_action.assert_not_called()
-        self.assertAlmostEqual(d._pending_tap[CODE], 1.23)
+        self.assertAlmostEqual(d._pending_tap[CODE].deadline, 1.23)
 
         self.clock.now = 1.229
         d._expire_pending_taps(self.clock.now)
@@ -342,17 +342,111 @@ class DoubleTapTests(unittest.TestCase):
         d._expire_pending_taps(2.0)
         d._do_action.assert_not_called()
 
+    def test_orphan_release_and_unpolled_long_press_cannot_arm(self):
+        for hold in ("record", ""):
+            d = make_daemon(parse_bind(hold=hold))
+            d._do_action = Mock()
+            self.release(d)
+            self.assertFalse(d._pending_tap)
+            self.tap(d, 1.0, hold=0.25)
+            self.assertFalse(d._pending_tap)
+            self.tap(d, 1.4, hold=0.26)
+            self.assertFalse(d._pending_tap)
+            d._do_action.assert_not_called()
+
+    def test_hold_deadline_and_release_stop_once(self):
+        d = make_daemon(parse_bind())
+        d._start_record = Mock(return_value=True)
+        d._finish_record = Mock()
+        self.press(d)
+        self.assertAlmostEqual(d._gesture_timeout(1.24, .05), .01)
+        self.clock.now = 1.25
+        d._expire_pending_holds(self.clock.now, [FakeDevice(True)])
+        d._start_record.assert_called_once_with(
+            key="rightalt", mode="hold", autosend=False)
+        d.recording, d._rec_key, d._rec_mode = True, "rightalt", "hold"
+        self.release(d)
+        self.release(d)
+        d._finish_record.assert_called_once()
+        self.assertFalse(d._pending_tap)
+
+    def test_stale_session_or_binding_cannot_fire_or_pair(self):
+        for change in ("binding", "generation", "finished"):
+            for pair in (False, True):
+                with self.subTest(change=change, pair=pair):
+                    d = make_daemon(parse_bind())
+                    d._do_action = Mock()
+                    d.recording = change == "finished"
+                    self.tap(d, 1.)
+                    if change == "binding":
+                        d._binding_for(CODE)["tap"] = "record_send"
+                    elif change == "generation":
+                        d._rec_gen += 1
+                    else:
+                        d.recording = False
+                    if pair:
+                        self.clock.now = 1.12
+                        self.press(d)
+                    d._expire_pending_taps(2.)
+                    self.assertFalse(d._pending_tap)
+                    d._do_action.assert_not_called()
+
+    def test_deferred_playback_tap_stops_only_its_session(self):
+        d = make_daemon(parse_bind(hold="", tap="playback"))
+        d.recording, d._rec_key, d._rec_mode = True, "rightalt", "tap"
+        d._rec_gen = 4
+        d._finish_record = Mock()
+        d._do_action = Mock()
+        with patch.object(daemon, "STOP_GUARD", 0):
+            self.tap(d, 1.)
+            d._expire_pending_taps(1.24)
+        d._finish_record.assert_called_once_with(generation=4)
+        d._do_action.assert_not_called()
+
     def test_double_tap_config_validation(self):
         bind = parse_bind(double_tap="record", double_tap_window=0.35)
         self.assertEqual(bind["double_tap"], "record")
         self.assertEqual(bind["double_tap_window"], 0.35)
         with self.assertRaises(SystemExit):
             parse_bind(double_tap="bogus")
-        for bad in (0, -0.1, 5.1, "nope", float("nan"), float("inf")):
+        with self.assertRaises(SystemExit):
+            parse_bind(double_tap=False)
+        for bad in (True, "0.2", 0, -0.1, 5.1, "nope", float("nan"), float("inf")):
             with self.subTest(window=bad), self.assertRaises(SystemExit):
                 parse_bind(double_tap_window=bad)
         with self.assertRaises(SystemExit):
             parse_bind(toggle="record", double_tap="record")
+
+    def test_queued_events_keep_their_spacing_and_debounce(self):
+        d = make_daemon(parse_bind())
+        d._do_action = Mock()
+        dev = Mock()
+        events = []
+        for stamp, value in [(10., 1), (10.03, 0), (10.04, 1), (10.05, 0),
+                             (10.4, 1), (10.43, 0), (10.51, 1), (10.55, 0)]:
+            event = Mock(type=1, value=value, code=CODE)
+            event.timestamp.return_value = stamp
+            events.append(event)
+        dev.read.return_value = events
+
+        class StopLoop(Exception):
+            pass
+
+        with (patch.object(daemon, "KEY_BINDINGS", [parse_bind()]),
+              patch.object(daemon, "KEY_DEBOUNCE", .05),
+              patch.object(daemon, "WAKEWORD_ENABLED", False),
+              patch.object(daemon, "_write_state"),
+              patch.object(daemon, "_watch_devices", return_value=[dev]),
+              patch.object(daemon.time, "time", return_value=11.),
+              patch.object(daemon.select, "select",
+                           side_effect=[([dev], [], []), StopLoop])):
+            with self.assertRaises(StopLoop):
+                d.run()
+        self.assertEqual(d._do_action.call_args_list, [
+            call("paste", "rightalt", "tap"),
+            call("record", "rightalt", "toggle"),
+        ])
+        self.assertFalse(d._pending_tap)
 
     def test_double_tap_only_binding_and_loop_deadline(self):
         bind = parse_bind(tap="", hold="", double_tap="record",
@@ -369,7 +463,7 @@ class DoubleTapTests(unittest.TestCase):
 
         # Run loop must wake at the deferred deadline even with no input.
         d = make_daemon(parse_bind())
-        d._pending_tap[CODE] = 1.20
+        d._arm_pending_tap(CODE, 1.0, d._binding_for(CODE))
         d._do_action = Mock()
         dev = Mock()
         dev.read.return_value = []
@@ -377,7 +471,7 @@ class DoubleTapTests(unittest.TestCase):
             pass
         def poll(devices, writes, errors, timeout):
             if self.clock.now < 1.20:
-                self.assertLessEqual(timeout, 0.050001)
+                self.assertAlmostEqual(timeout, 0.03)
                 self.clock.now = 1.20  # deadline elapses while idle
                 return [], [], []
             raise StopLoop

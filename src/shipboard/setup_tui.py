@@ -246,7 +246,7 @@ def _add_bind_cli(binds: list) -> str:
     tap = _pick_action_cli("tap (short press) —", "")
     hold = _pick_action_cli("hold (long press) —", "")
     tog = _pick_action_cli("toggle (press to start/stop) —", "")
-    dtap = _pick_action_cli("double tap (two short presses) —", "")
+    dtap = _pick_action_cli("double tap (on second press) —", "")
     if tog and dtap:
         return "cannot combine toggle and double_tap — bind not added"
     thr = _ask_threshold_cli(_HOLD_THRESHOLD_DEFAULT)
@@ -282,6 +282,8 @@ def _edit_bind_cli(binds: list) -> str:
         _key_code(nk)
     except SystemExit as e:
         return str(e)
+    original = b
+    b = original.copy()
     b["tap"] = _pick_action_cli(f"tap (was {b.get('tap') or 'off'}) —", b.get("tap", ""))
     b["hold"] = _pick_action_cli(f"hold (was {b.get('hold') or 'off'}) —", b.get("hold", ""))
     b["toggle"] = _pick_action_cli(f"toggle (was {b.get('toggle') or 'off'}) —",
@@ -289,9 +291,8 @@ def _edit_bind_cli(binds: list) -> str:
     b["double_tap"] = _pick_action_cli(
         f"double tap (was {b.get('double_tap') or 'off'}) —",
         b.get("double_tap", ""))
-    conflict = bool(b.get("toggle") and b.get("double_tap"))
-    if conflict:
-        b["double_tap"] = ""
+    if b["toggle"] and b["double_tap"]:
+        return "cannot combine toggle and double_tap — bind unchanged"
     thr = _ask_threshold_cli(b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
     if thr is not None:
         b["hold_threshold"] = thr
@@ -300,8 +301,7 @@ def _edit_bind_cli(binds: list) -> str:
     if win is not None:
         b["double_tap_window"] = win
     b["key"] = nk
-    if conflict:
-        return f"updated {nk} (double_tap cleared: cannot combine with toggle)"
+    original.update(b)
     return f"updated {nk}"
 
 
@@ -661,7 +661,7 @@ def _tui_main() -> int:
                     stdscr.addnstr(2 + i, 1, line[:w_ - 2], w_ - 2, attrs)
                 note = ("tap = short press · hold = long press · toggle = "
                         "press to start/stop (overrides tap) · double tap = "
-                        "two short presses (toggle lifecycle)")
+                        "second press inside window (clear toggle first)")
                 stdscr.addnstr(2 + len(rows) + 1, 1, note[:w_ - 2], w_ - 2, curses.A_DIM)
                 stdscr.addnstr(h_ - 1, 0, " ↑/↓ move · Enter edit line · q/Esc back", w_ - 1)
                 stdscr.noutrefresh()
@@ -708,10 +708,11 @@ def _tui_main() -> int:
                 else:  # tap / hold / toggle / double_tap
                     value = _choose_action(stdscr, f"{label}:",
                                            bind.get(field, "") or "")
-                    if field == "double_tap" and value and bind.get("toggle"):
-                        continue  # cannot combine with toggle
-                    if field == "toggle" and value and bind.get("double_tap"):
-                        bind["double_tap"] = ""
+                    if ((field == "double_tap" and bind.get("toggle"))
+                            or (field == "toggle" and bind.get("double_tap"))):
+                        if value:
+                            curses.beep()
+                            continue
                     bind[field] = value
 
     def _add_bind_flow(stdscr) -> str:

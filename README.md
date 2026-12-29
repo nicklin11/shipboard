@@ -195,7 +195,7 @@ key = "pause"            # evdev name, with or without the KEY_ prefix
 tap = "record"           # short press  ("" = nothing)
 hold = "record_send"     # held >= hold_threshold  ("" = nothing)
 toggle = ""              # press-start / press-stop (overrides tap)
-double_tap = ""          # two short presses within double_tap_window ("" = off)
+double_tap = ""          # second press within double_tap_window ("" = off)
 double_tap_window = 0.2  # seconds, measured from the first release
 hold_threshold = 0.25    # seconds
 ```
@@ -206,7 +206,7 @@ hold_threshold = 0.25    # seconds
 | `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` |
 | `hold` | action when held past `hold_threshold` |
 | `toggle` | action toggled by presses (overrides `tap` when set) |
-| `double_tap` | action on two short presses; runs through the `toggle` lifecycle (`""` disables it) |
+| `double_tap` | action on the second press; runs through the `toggle` lifecycle (`""` disables it) |
 | `double_tap_window` | double-tap recognition window, seconds (default `0.2`) |
 | `hold_threshold` | tap vs hold boundary, seconds |
 
@@ -226,6 +226,11 @@ double_tap = "record"
 double_tap_window = 0.2
 hold_threshold = 0.25
 ```
+
+The window must be greater than zero and at most 5 seconds. The usual
+`key_debounce` still filters rapid presses (default 50 ms), so use a longer
+window. The first press must be shorter than `hold_threshold` even if no
+hold action is set. The normal recording stop guard still applies.
 
 With `double_tap` set, the first short tap is deferred only for
 `double_tap_window` seconds after its release so the second press can be

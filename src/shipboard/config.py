@@ -37,7 +37,7 @@ record_channels = 1    # channels for pw-record and the wake listener
 # Keys -> behaviour: each physical key maps to tap / hold / toggle / double_tap.
 # tap  = short press (< hold_threshold), hold = long press (>= hold_threshold),
 # toggle = press to start/stop (overrides tap when set).
-# double_tap = action on two short presses within double_tap_window seconds
+# double_tap = action on a second press within double_tap_window seconds
 #   (measured from the first release); runs through the toggle lifecycle.
 # actions: "" (off), "record" (record->copy), "record_send" (record->copy->paste+Enter), "paste" (paste clipboard)
 # Playback: "live" (clipboard), "live_paste" (focused window, no Enter)
@@ -183,6 +183,8 @@ def _parse_key_bindings(cfg: dict) -> list:
             tap = _strict_action(entry.get("tap", ""))
             hold = _strict_action(entry.get("hold", ""))
             toggle = _strict_action(entry.get("toggle", ""))
+            if not isinstance(entry.get("double_tap", ""), str):
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad double_tap action")
             double_tap = _strict_action(entry.get("double_tap", ""))
             try:
                 thr = float(entry.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
@@ -190,11 +192,10 @@ def _parse_key_bindings(cfg: dict) -> list:
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad hold_threshold")
             if not (0 < thr <= 5):
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} hold_threshold out of range (0..5)")
-            try:
-                dt_window = float(entry.get("double_tap_window",
-                                            _DOUBLE_TAP_WINDOW_DEFAULT))
-            except Exception:
+            window = entry.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+            if type(window) not in (int, float):
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad double_tap_window")
+            dt_window = float(window)
             if not (0 < dt_window <= 5):
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} double_tap_window out of range (0..5)")
             if double_tap and toggle:
@@ -602,7 +603,7 @@ def _save_config_file(values: dict) -> None:
             try:
                 win = float(b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT))
                 if win != _DOUBLE_TAP_WINDOW_DEFAULT:
-                    lines.append(f"double_tap_window = {win:g}")
+                    lines.append(f"double_tap_window = {win!r}")
             except Exception:
                 pass
     lines.append("")

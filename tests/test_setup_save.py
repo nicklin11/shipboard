@@ -275,6 +275,13 @@ check(dt_config["key_bind"] == [
     {"key": "f13", "double_tap": "record", "double_tap_window": 0.15}],
       f"double-tap binding must survive setup: {dt_config.get('key_bind')}")
 
+out, preserved = _drive(["1", "n", "f13", "3", "1", "", "1", "", "0.12345678",
+                         "e", "1", "f14", "", "", "1", "", "q", "s", "q"])
+check("bind unchanged" in out and preserved["key_bind"] == [
+    {"key": "f13", "tap": "paste", "hold": "record",
+     "double_tap": "record", "double_tap_window": 0.12345678}],
+      "a conflicting edit must preserve the whole binding and window precision")
+
 # 4c. invalid inputs: unknown command, bad field number, bad field value
 out, _parsed = _drive(["9", "2", "99", "", "3", "5", "abc", "", "q"])
 check("unknown command: 9" in out, "unknown command path")
