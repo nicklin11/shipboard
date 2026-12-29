@@ -27,7 +27,8 @@ from .config import (DEFAULT_CONFIG_PATH, DEFAULT_CONFIG_TEXT, MAX_HOLD,
                      WHISPER_URL, _CFG, _FIELD_CHOICES, _SETUP_FIELDS,
                      _SETUP_SECTIONS, SECTION_ADVANCED, SECTION_RECORDING,
                      _field_defaults, _fmt_value, _parse_value,
-                     _save_config_file, _setup_prefill)
+                     _save_config_file, _setup_prefill,
+                     _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _daemon_running
 
@@ -107,12 +108,15 @@ def _section_fields(section: str) -> list:
 
 
 def _bind_summary(b: dict) -> str:
-    """One-line bind summary: toggle/hold/tap in daemon precedence order."""
+    """One-line bind summary: toggle/hold/double_tap/tap in daemon order."""
     segs = []
     if b.get("toggle"):
         segs.append(f"toggle={b['toggle']}")
+    if b.get("double_tap"):
+        win = b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+        segs.append(f"double_tap={b['double_tap']}@{float(win):g}s")
     if b.get("hold"):
-        segs.append(f"hold={b['hold']}@{b.get('hold_threshold', 0.25):g}s")
+        segs.append(f"hold={b['hold']}@{b.get('hold_threshold', _HOLD_THRESHOLD_DEFAULT):g}s")
     if b.get("tap"):
         segs.append(f"tap={b['tap']}")
     return " · ".join(segs) if segs else "(off)"
@@ -215,6 +219,20 @@ def _ask_threshold_cli(default: float) -> float | None:
     return None
 
 
+def _ask_double_tap_window_cli(default: float = _DOUBLE_TAP_WINDOW_DEFAULT) -> float | None:
+    """Per-bind double-tap window; Enter keeps the default, bad input -> None."""
+    raw = input(f"  double-tap window [{default:g}] > ").strip()
+    if not raw:
+        return default
+    try:
+        win = float(raw)
+        if 0 < win <= 5:
+            return win
+    except ValueError:
+        pass
+    return None
+
+
 def _add_bind_cli(binds: list) -> str:
     cap = _capture_key_cli()
     k = cap or input("  key (e.g. rightalt/f13) > ").strip().lower()
@@ -229,13 +247,21 @@ def _add_bind_cli(binds: list) -> str:
     tap = _pick_action_cli("tap (short press) —", "")
     hold = _pick_action_cli("hold (long press) —", "")
     tog = _pick_action_cli("toggle (press to start/stop) —", "")
-    thr = _ask_threshold_cli(0.25)
+    dtap = _pick_action_cli("double tap (on second press) —", "")
+    if tog and dtap:
+        return "cannot combine toggle and double_tap — bind not added"
+    thr = _ask_threshold_cli(_HOLD_THRESHOLD_DEFAULT)
     if thr is None:
         return "bad threshold (0..5) — bind not added"
-    binds.append({"key": k, "tap": tap, "hold": hold,
-                  "toggle": tog, "hold_threshold": thr})
+    win = _ask_double_tap_window_cli()
+    if win is None:
+        return "bad double-tap window (0..5) — bind not added"
+    binds.append({"key": k, "tap": tap, "hold": hold, "toggle": tog,
+                  "double_tap": dtap, "double_tap_window": win,
+                  "hold_threshold": thr})
     return (f"added {k}  tap={tap or 'off'} hold={hold or 'off'} "
-            f"toggle={tog or 'off'} @{thr:g}s")
+            f"toggle={tog or 'off'} double_tap={dtap or 'off'} "
+            f"@{thr:g}s / {win:g}s")
 
 
 def _edit_bind_cli(binds: list) -> str:
@@ -257,14 +283,26 @@ def _edit_bind_cli(binds: list) -> str:
         _key_code(nk)
     except SystemExit as e:
         return str(e)
+    original = b
+    b = original.copy()
     b["tap"] = _pick_action_cli(f"tap (was {b.get('tap') or 'off'}) —", b.get("tap", ""))
     b["hold"] = _pick_action_cli(f"hold (was {b.get('hold') or 'off'}) —", b.get("hold", ""))
     b["toggle"] = _pick_action_cli(f"toggle (was {b.get('toggle') or 'off'}) —",
                                    b.get("toggle", ""))
-    thr = _ask_threshold_cli(b.get("hold_threshold", 0.25))
+    b["double_tap"] = _pick_action_cli(
+        f"double tap (was {b.get('double_tap') or 'off'}) —",
+        b.get("double_tap", ""))
+    if b["toggle"] and b["double_tap"]:
+        return "cannot combine toggle and double_tap — bind unchanged"
+    thr = _ask_threshold_cli(b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
     if thr is not None:
         b["hold_threshold"] = thr
+    win = _ask_double_tap_window_cli(
+        b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT))
+    if win is not None:
+        b["double_tap_window"] = win
     b["key"] = nk
+    original.update(b)
     return f"updated {nk}"
 
 
@@ -380,7 +418,7 @@ def _cli_section_loop(values: dict, section: str) -> None:
                 for i, b in enumerate(binds, start=1):
                     print(f"   {i}. {_key_label(b['key']):<14} {_bind_summary(b)}")
             else:
-                print("   (none — [n] add: press the key, then pick tap/hold/toggle)")
+                print("   (none — [n] add: press the key, then pick tap/hold/toggle/double tap)")
             print("   [n] add bind · [e] edit bind · [d] delete bind ·"
                   " [c] compositor hints")
             print("  fields:")
@@ -590,7 +628,7 @@ def _tui_main() -> int:
 
     def _edit_bind_page(stdscr, bind, binds) -> None:
         """Per-bind editor: one option per line. Key = press-to-capture,
-        tap/hold/toggle = action pickers, hold_delay = seconds prompt."""
+        tap/hold/toggle/double_tap = action pickers, delays = seconds prompts."""
         rows = [
             ("Key", "key", "press key to re-bind"),
             ("Tap (short)", "tap", "record / record_send / realtime_send / paste / live / live_paste / playback / off"),
@@ -598,6 +636,9 @@ def _tui_main() -> int:
             ("Hold delay (s)", "hold_threshold", "seconds 0–5"),
             ("Toggle (start/stop)", "toggle",
              "record / record_send / realtime_send / paste / live / live_paste / playback / off (overrides tap)"),
+            ("Double tap", "double_tap",
+             "record / record_send / realtime_send / paste / live / live_paste / playback / off"),
+            ("Double-tap window (s)", "double_tap_window", "seconds 0–5"),
         ]
         sel = 0
         while True:
@@ -611,14 +652,17 @@ def _tui_main() -> int:
                     if field == "key":
                         cur = _key_label(bind["key"])
                     elif field == "hold_threshold":
-                        cur = f"{bind.get('hold_threshold', 0.25):g}s"
+                        cur = f"{bind.get('hold_threshold', _HOLD_THRESHOLD_DEFAULT):g}s"
+                    elif field == "double_tap_window":
+                        cur = f"{bind.get('double_tap_window', _DOUBLE_TAP_WINDOW_DEFAULT):g}s"
                     else:
                         cur = bind.get(field, "") or "off"
                     line = f" {i + 1}. {label:<20} {cur:<16} [{field_hint}]"
                     attrs = curses.A_REVERSE if i == sel else 0
                     stdscr.addnstr(2 + i, 1, line[:w_ - 2], w_ - 2, attrs)
                 note = ("tap = short press · hold = long press · toggle = "
-                        "press to start/stop (overrides tap)")
+                        "press to start/stop (overrides tap) · double tap = "
+                        "second press inside window (clear toggle first)")
                 stdscr.addnstr(2 + len(rows) + 1, 1, note[:w_ - 2], w_ - 2, curses.A_DIM)
                 stdscr.addnstr(h_ - 1, 0, " ↑/↓ move · Enter edit line · q/Esc back", w_ - 1)
                 stdscr.noutrefresh()
@@ -648,18 +692,29 @@ def _tui_main() -> int:
                     except SystemExit:
                         continue  # unknown key name — keep the old key
                     bind["key"] = rec
-                elif field == "hold_threshold":
-                    raw = _prompt_line(stdscr, "hold delay seconds (0–5)",
-                                       f"{bind.get('hold_threshold', 0.25):g}").strip()
+                elif field in ("hold_threshold", "double_tap_window"):
+                    if field == "hold_threshold":
+                        prompt, default = "hold delay seconds (0–5)", _HOLD_THRESHOLD_DEFAULT
+                    else:
+                        prompt, default = "double-tap window seconds (0–5)", _DOUBLE_TAP_WINDOW_DEFAULT
+                    raw = _prompt_line(
+                        stdscr, prompt,
+                        f"{bind.get(field, default):g}").strip()
                     try:
                         v = float(raw)
                     except ValueError:
-                        continue  # bad input — keep the old threshold
+                        continue  # bad input — keep the old value
                     if 0 < v <= 5:
-                        bind["hold_threshold"] = v
-                else:  # tap / hold / toggle
-                    bind[field] = _choose_action(stdscr, f"{label}:",
-                                                 bind.get(field, "") or "")
+                        bind[field] = v
+                else:  # tap / hold / toggle / double_tap
+                    value = _choose_action(stdscr, f"{label}:",
+                                           bind.get(field, "") or "")
+                    if ((field == "double_tap" and bind.get("toggle"))
+                            or (field == "toggle" and bind.get("double_tap"))):
+                        if value:
+                            curses.beep()
+                            continue
+                    bind[field] = value
 
     def _add_bind_flow(stdscr) -> str:
         """Capture a key, append the bind, drop into its editor."""
@@ -678,7 +733,8 @@ def _tui_main() -> int:
         if any(b.get("key") == name for b in binds):
             return f"duplicate key {name!r} — each key once"
         bind = {"key": name, "tap": "", "hold": "", "toggle": "",
-                "hold_threshold": 0.25}
+                "double_tap": "", "double_tap_window": _DOUBLE_TAP_WINDOW_DEFAULT,
+                "hold_threshold": _HOLD_THRESHOLD_DEFAULT}
         binds.append(bind)
         _edit_bind_page(stdscr, bind, binds)
         return f"added {name}: {_bind_summary(bind)}"
@@ -834,7 +890,8 @@ def _tui_main() -> int:
                 return f"{left} — Enter to open"
             if kind == "bind":
                 return (f"{left} — Enter edit · n add · d delete · "
-                        "c compositor hints · toggle overrides tap")
+                        "c compositor hints · toggle overrides tap · "
+                        "double tap uses toggle lifecycle")
             _key, label, _conv, _sec, desc, fmt = _SETUP_FIELDS[payload]
             return f"{label} — {desc}   [{fmt}]"
 

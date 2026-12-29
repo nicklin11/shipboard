@@ -186,7 +186,8 @@ def _checks():
     yield "ok", f"Python {sys.version.split()[0]} ({env})"
     if PathFinder.find_spec("evdev") is None:
         yield "missing", "evdev — reinstall shipboard in the active environment"
-    actions = {b.get(key) for b in config.KEY_BINDINGS for key in ("tap", "toggle", "hold")}
+    actions = {b.get(key) for b in config.KEY_BINDINGS
+               for key in ("tap", "toggle", "hold", "double_tap")}
     live = bool(actions & {"live", "live_paste"})
     shared = ("numpy", "sherpa_onnx")
     yield _dependencies("live", ("numpy",) if config.LIVE_ENGINE == "tinyasr" else shared, live)
@@ -207,8 +208,11 @@ def _checks():
         yield from _wake_assets()
     playback = live or "playback" in actions
     meter = config.TAP_STOP_SILENCE > 0 and any(
-        (b.get("toggle") or b.get("tap")) in ("record", "record_send", "realtime_send")
-        for b in config.KEY_BINDINGS)
+        action in ("record", "record_send", "realtime_send")
+        for b in config.KEY_BINDINGS
+        for action in (b.get("toggle"),
+                       None if b.get("toggle") else b.get("tap"),
+                       b.get("double_tap")))
     forced = str(config._CFG.get("record_backend", "auto")).strip().lower()
     ffmpeg = forced == "ffmpeg" or (forced in ("", "auto") and not shutil.which("pw-record"))
     if ffmpeg:

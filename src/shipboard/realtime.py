@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import time
+import threading
 
 from .actions import copy_to_clipboard, normalize_text, send_keys
 from .config import DRY_RUN
@@ -35,12 +36,44 @@ class Output:
         self.previous = ""
         self.written = ""
         self.blocked = False
+        self.condition = threading.Condition()
+        self.pending = None
+        self.worker = None
+        self.closed = False
+
+    def submit(self, draft):
+        # A slow clipboard must never block the native decoder or its PCM queue.
+        with self.condition:
+            if self.closed:
+                return
+            self.pending = draft
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._run, daemon=True,
+                                               name="shipboard-preview")
+                self.worker.start()
+            self.condition.notify()
+
+    def _run(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.pending is not None)
+                if self.closed:
+                    return
+                draft, self.pending = self.pending, None
+            self.preview(draft)
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify()
+        if self.worker:
+            self.worker.join()
 
     def append(self, text, enter):
         if self.blocked or DRY_RUN:
             return False
         if not text.startswith(self.written):
-            self.blocked = True
+            # A temporary revision may settle back on the pasted prefix.
             return False
         suffix = text[len(self.written):]
         if not suffix:
@@ -64,14 +97,18 @@ class Output:
     def preview(self, draft):
         # Wait for agreement across updates and keep the mutable tail for finalization.
         text = clean(draft)
-        prefix = text.rsplit(" ", 3)
-        if len(prefix) == 4 and self.previous.startswith(prefix[0] + " "):
-            stable = prefix[0].rstrip(".,!?:;…")
+        common = os.path.commonprefix((self.previous, text))
+        # Show the first few words promptly, then allow for longer revisions.
+        count = len(common.split())
+        tail = min(6, max(2, count - 3))
+        if count > tail:
+            stable = common.rsplit(" ", tail)[0].rstrip(".,!?:;…")
             if len(stable) > len(self.written):
                 self.append(stable, False)
         self.previous = text
 
     def finish(self, text, enter):
+        self.close()
         text = clean(text)
         if not text:
             raise RuntimeError("Nothing recognized")
