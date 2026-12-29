@@ -7,6 +7,7 @@ WebRTC library is needed; the native build is exercised manually/doctor-side.
 """
 import os
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,19 +27,20 @@ with patch.object(ns.config, "NOISE_SUPPRESSION", False):
         audio.start_recording(Path("x.wav"))
         rec.assert_called_once()
 
-# Enabled with a fake helper: pw-cat is chained into the helper.
-import tempfile
-
-fake = Path(tempfile.mkdtemp()) / "fake_apm.sh"
-fake.write_text("#!/bin/sh\ncat\n")
-fake.chmod(0o755)
-env = patch.dict(os.environ, SHIPBOARD_APM_BIN=str(fake))
-with env, patch.object(ns.config, "NOISE_SUPPRESSION", True), \
-        patch.object(ns.config, "NS_LEVEL", "low"), \
-        patch.object(ns.config, "RATE", 16000):
-    chain = ns.open_stream(["pw-cat", "-r", "-"])
-    assert chain.stdout is not None
-    chain.terminate()
+# Real pipes and child cleanup, with no microphone or PipeWire dependency.
+with tempfile.TemporaryDirectory() as directory, patch.multiple(
+        ns.config, NOISE_SUPPRESSION=True, NS_LEVEL="low", RATE=16000):
+    fake = Path(directory) / "fake_apm.sh"
+    fake.write_text('#!/bin/sh\n[ "$1 $2" = "16000 low" ] || exit 1\nexec cat\n')
+    fake.chmod(0o755)
+    pcm = bytes(range(32))
+    with patch.dict(os.environ, SHIPBOARD_APM_BIN=str(fake)):
+        chain = ns.open_stream([sys.executable, "-c", f"import os; os.write(1, {pcm!r})"])
+        try:
+            assert chain.wait(timeout=3) == 0
+            assert chain.stdout.read() == pcm
+        finally:
+            ns.close_stream(chain)
     # Level validation is strict: a typo must not silently pick a level.
     with patch.object(ns.config, "NS_LEVEL", "loud"):
         try:
