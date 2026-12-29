@@ -3,7 +3,7 @@ import json
 import sys
 from itertools import count
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from shipboard import latency, realtime, tinyasr
@@ -28,7 +28,7 @@ model.push.side_effect = [
 model.finish.return_value = event("replace", revision)
 stream = tinyasr.Stream(model, 1)
 stream.timing = trace
-with (patch.dict(sys.modules, numpy=Mock()),
+with (patch.dict(sys.modules, numpy=MagicMock()),
       patch.object(realtime, "focus", return_value=("secret", 42)),
       patch.object(realtime, "copy_to_clipboard") as copy,
       patch.object(realtime, "Editor") as editor):
@@ -39,6 +39,8 @@ with (patch.dict(sys.modules, numpy=Mock()),
         draft = stream.update(b"secret", floating=True)
         if seq <= 4:
             output.preview(draft)
+        elif seq in (5, 6):
+            assert draft == (revision if seq == 5 else first)
         else:
             assert draft is None
     assert output.finish(stream.update(), False)
@@ -69,3 +71,27 @@ with patch.object(realtime, "focus", return_value=(7, 42)):
 assert [line.split("stage=")[1] for line in lines] == [
     "submitted", "coalesced", "submitted", "skip_closing"]
 assert "frame=10" in lines[1] and "frame=11" in lines[-1]
+
+# Pauses are not EOF. Empty revisions retract a tail, silence has no callback.
+model = Mock()
+model.push.side_effect = [
+    event("partial", "draft"), event("partial", ""), "[]",
+    event("commit", "first"), "[]", event("partial", "again"),
+    json.dumps(json.loads(event("commit", "second")) + json.loads(event("partial", ""))),
+    event("replace", "corrected"), event("replace", ""), "[]",
+    json.dumps(json.loads(event("commit", "last")) + json.loads(event("partial", "word")))]
+model.finish.return_value = event("commit", "word")
+from contextlib import nullcontext
+
+model.session.return_value = nullcontext(tinyasr.Stream(model, 1))
+engine = tinyasr.Engine(Path("."), "ru")
+engine.model = model
+seen = []
+with patch.dict(sys.modules, numpy=MagicMock()):
+    worker = tinyasr.Recognition(engine, seen.append)
+    worker.start()
+    for _ in range(11):
+        worker.feed(bytes(2560))
+    assert worker.finish() == "last word"
+assert seen == ["draft", "", "first", "first again", "first second", "corrected", "", "last word"]
+model.finish.assert_called_once()
