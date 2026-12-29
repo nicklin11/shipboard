@@ -15,7 +15,7 @@ from .locks import open_lock
 from .config import (DAEMON_LOCK_PATH, DEFAULT_CONFIG_PATH, KEY_BINDINGS,
                      MAX_HOLD, MIN_RECORDING, NORMALIZE, PASTE_COMBO,
                      RECORD_TARGET, SEND_ENTER, WAKEWORD_ENABLED,
-                     WAKEWORD_KEYWORDS, WHISPER_URL,
+                     WAKEWORD_KEYWORDS, WHISPER_URL, TINYASR_DIR, TINYASR_LANG,
                      _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_label
 
@@ -134,7 +134,8 @@ def _status_main(verbose=False) -> int:
     now = time.monotonic()
     print(f"daemon:    {'running' if running else 'stopped'}")
     print(f"config:    {DEFAULT_CONFIG_PATH}")
-    print(f"stt:       {WHISPER_URL}")
+    mic = f"TinyASR ({TINYASR_LANG}, CPU)" if TINYASR_DIR else WHISPER_URL
+    print(f"stt:       {mic}")
     if KEY_BINDINGS:
         hdr = "keys:"
         for b in KEY_BINDINGS:

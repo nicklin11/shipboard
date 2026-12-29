@@ -8,6 +8,8 @@ A whisper.cpp server that **sleeps when idle** (frees ~1.5 GiB of VRAM) and
 daemon that turns trigger keys (and optional wake words) into dictation:
 record → whisper → clipboard → paste → Enter.
 
+[TinyASR microphone streaming](contrib/tinyasr/README.md) is available for manual validation as the planned primary dictation path.
+
 Everything runs locally — no cloud, no audio leaves your machine.
 
 ```

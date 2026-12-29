@@ -32,7 +32,9 @@ from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
                      _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
-from .stt import ClipboardError, _transcribe_copy
+from .stt import ClipboardError, _transcribe_copy, copy_transcript
+from .tinyasr import Engine, Recognition
+from .config import SHOW_TRANSCRIPT, TINYASR_DIR, TINYASR_LANG
 from .silence import SilenceTimer
 from .vad import new_vad
 from . import ns as _ns
@@ -239,6 +241,7 @@ class _Recording:
     directory: Path
     lock: IO
     id: str
+    recognition: Recognition | None = None
 
     def trace(self, event: str) -> None:
         elapsed = time.monotonic() - self.started
@@ -251,6 +254,7 @@ class _Daemon:
         self.recording = False
         self._session: _Recording | None = None
         self._closing = False
+        self._engine = Engine(Path(TINYASR_DIR).expanduser(), TINYASR_LANG) if TINYASR_DIR else None
         self._stop_event = threading.Event()
         self._live: LiveSession | None = None
         self._playback_ready_at = 0.0
@@ -295,6 +299,7 @@ class _Daemon:
         # dir and propagating out of run() into a systemd crash loop.
         lock_fh = None
         tmp_dir: Path | None = None
+        recognition = None
         try:
             lock_fh = open_lock(LOCK_PATH)
             try:
@@ -305,8 +310,21 @@ class _Daemon:
                 return False
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
-            proc = record_wav(wav) if playback else start_recording(wav)
+            if not playback and getattr(self, "_engine", None):
+                def preview(text):
+                    if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
+                        with self._rec_claim:
+                            if self._session and self._session.recognition is recognition:
+                                print("\r\033[K" + text[-72:], end="", file=sys.__stderr__, flush=True)
+
+                recognition = Recognition(self._engine, preview)
+                recognition.start()
+                proc = start_recording(wav, recognition)
+            else:
+                proc = record_wav(wav) if playback else start_recording(wav)
         except Exception as exc:
+            if recognition:
+                recognition.cancel()
             _log(f"record start failed: {type(exc).__name__}")
             if lock_fh is not None:
                 try:
@@ -320,7 +338,7 @@ class _Daemon:
 
         trigger = "wake" if wake else "playback" if playback else "key"
         session = _Recording(trigger, mode or ("record_send" if autosend else "record"),
-                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex)
+                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex, recognition)
         with self._rec_claim:
             if not self._closing:
                 self._session = session
@@ -375,6 +393,8 @@ class _Daemon:
                 return None
             session = self._session
             if session is not None:
+                if session.recognition and SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
+                    print("\r\033[K", end="", file=sys.__stderr__, flush=True)
                 self._session = None
                 self.recording = self.wake_rec = False
                 self._rec_key = self._rec_mode = None
@@ -429,7 +449,15 @@ class _Daemon:
             _write_state(state="processing")
             session.trace("processing")
             try:
-                if playback:
+                if session.recognition:
+                    if session.proc.error or session.proc.poll() is None:
+                        raise RuntimeError("Incomplete PCM capture")
+                    text = session.recognition.finish()
+                    with self._rec_claim:
+                        if self._closing:
+                            return
+                        _, preview = copy_transcript(text)
+                elif playback:
                     _, preview = _transcribe_copy(wav, language=LIVE_LANGUAGE)
                 else:
                     _, preview = _transcribe_copy(wav)
@@ -441,7 +469,7 @@ class _Daemon:
                     outcome, delivery = "ok", "copy_error"
                 msg = str(exc)
                 if msg != "Nothing recognized":
-                    # whisper down / cold / timed out: keep the audio so the
+                    # On recognition failure keep the audio so the
                     # words are not lost (the temp dir is removed below).
                     saved = save_failed(wav)
                     if saved is not None:
@@ -478,6 +506,8 @@ class _Daemon:
                 _write_state(state="copied")
                 _notify("shipboard", f"Copied: {preview}")
         finally:
+            if session.recognition:
+                session.recognition.cancel()
             shutil.rmtree(session.directory, ignore_errors=True)
             if delivery != "queued":
                 session.trace(f"complete processing={outcome} delivery={delivery}")
@@ -518,6 +548,8 @@ class _Daemon:
         if session:
             self._cancel(session)
         self._drain_injections(cancel=True)
+        if getattr(self, "_engine", None):
+            self._engine.close()
 
     @staticmethod
     def _cancel(session: _Recording) -> None:
@@ -527,6 +559,8 @@ class _Daemon:
         except Exception as exc:
             session.trace(f"stop_error={type(exc).__name__}")
         finally:
+            if session.recognition:
+                session.recognition.cancel()
             shutil.rmtree(session.directory, ignore_errors=True)
             session.lock.close()
             session.trace("complete processing=cancelled delivery=skipped")
@@ -595,7 +629,7 @@ class _Daemon:
         """Auto-stop a tap/toggle-started recording once speech goes quiet.
 
         Shares the wake listener's timer and RMS threshold
-        but with its own pw-cat meter, independent of the wake word engine.
+        and uses the streaming recorder’s PCM when available.
         `gen` pins the watcher to ONE recording: a watcher left over from a
         previous cycle must never stop the next one.
         """
@@ -606,7 +640,9 @@ class _Daemon:
         if RECORD_TARGET:
             cmd += ["--target", RECORD_TARGET]
         try:
-            proc = _ns.open_stream(cmd)
+            session = getattr(self, "_session", None)
+            meter_queue = session.proc.meter if session and session.recognition else None
+            proc = None if meter_queue else _ns.open_stream(cmd)
         except (OSError, RuntimeError) as exc:
             _log(f"tap silence: pw-cat failed ({exc}) — auto-stop off")
             return
@@ -620,7 +656,13 @@ class _Daemon:
                 return
             while (self.recording and gen == self._rec_gen
                    and self._rec_mode in ("tap", "toggle")):
-                raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))
+                if meter_queue:
+                    try:
+                        raw = meter_queue.get(timeout=.2)
+                    except queue.Empty:
+                        continue
+                else:
+                    raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))
                 if not raw:
                     break
                 now = time.monotonic()
@@ -639,7 +681,8 @@ class _Daemon:
                     break
         finally:
             try:
-                proc.terminate()
+                if proc is not None:
+                    proc.terminate()
             except Exception:
                 pass
 

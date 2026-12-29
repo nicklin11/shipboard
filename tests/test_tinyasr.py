@@ -1,0 +1,99 @@
+"""Native event semantics and microphone delivery, without model downloads."""
+import contextlib
+import io
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shipboard import audio, daemon, tinyasr
+
+native = Mock()
+native.finish.return_value = b'[{"type":"commit","words":[{"text":"last"}]}]'
+stream = tinyasr.Stream(native, 1)
+stream.words = ["first"]
+assert stream.update() == "first last"
+native.finish.return_value = b'[{"type":"replace","words":[{"text":"revised"}]}]'
+assert stream.update() == "revised"
+
+
+class FakeModel:
+    @contextlib.contextmanager
+    def session(self, language):
+        yield self
+
+    def update(self, pcm=None):
+        if pcm is None:
+            return "final text"
+        received.append(pcm)
+        return "draft" if len(received) == 1 else "revision"
+
+    def close(self):
+        pass
+
+
+received = []
+drafts = []
+engine = tinyasr.Engine(Path("."), "ru")
+engine.model = FakeModel()
+worker = tinyasr.Recognition(engine, drafts.append)
+worker.start()
+pcm = bytes(2560) + b"\x01\x02"
+tmp = Path(tempfile.mkdtemp())
+path = tmp / "rec.wav"
+chain = Mock(stdout=io.BytesIO(pcm))
+with patch.object(audio._ns, "open_stream", return_value=chain):
+    recorder = audio.start_recording(path, worker)
+    recorder.wait(2)
+assert recorder.error  # EOF before stop is a disconnect
+with wave.open(str(path)) as wav:
+    assert wav.readframes(2000) == pcm
+assert worker.finish() == "final text"
+assert received == [pcm[:-2], pcm[-2:]]
+assert drafts == ["draft", "revision"]
+
+for overflow in (True, False):
+    worker = tinyasr.Recognition(engine, drafts.append)
+    if overflow:
+        for i in range(65):
+            worker.feed(b"xx")
+    else:
+        worker.cancel()
+    worker.start()
+    try:
+        worker.finish()
+    except RuntimeError as exc:
+        assert ("fell behind" if overflow else "cancelled") in str(exc)
+    else:
+        raise AssertionError("invalid session produced a final")
+assert len(drafts) == 2
+
+# The final marker must not count as another audio frame at capacity.
+worker = tinyasr.Recognition(engine, drafts.append)
+for i in range(64):
+    worker.feed(b"xx")
+worker.start()
+assert worker.finish() == "final text"
+assert received[2:] == [b"xx"] * 64
+
+d = daemon._Daemon()
+proc = Mock(error=None)
+proc.poll.return_value = 0
+worker = Mock()
+worker.finish.return_value = "final text"
+d._session = daemon._Recording("key", "hold", "rightalt", False, time.monotonic()-5,
+                              proc, tmp, tempfile.TemporaryFile(), "fixture", worker)
+with (patch.object(daemon, "KEEP_AUDIO_DIR", None), patch.object(daemon, "_notify"),
+      patch.object(daemon, "_transcribe_copy") as whisper, patch.object(daemon, "send_keys") as send,
+      patch.object(daemon, "copy_transcript", return_value=("final text", "10 chars")) as copy):
+    d._finish_record(generation=d._rec_gen + 1)
+    worker.finish.assert_not_called()
+    d._finish_record()
+    d._finish_record()
+    worker.finish.assert_called_once()
+    copy.assert_called_once_with("final text")
+    whisper.assert_not_called()
+    send.assert_not_called()

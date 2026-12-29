@@ -138,6 +138,8 @@ WHISPER_CONTAINER = _cfg("whisper_container", "WHISPER_CONTAINER",
                          "whisper-local")
 WHISPER_LANGUAGE = _cfg("whisper_language", "SHIPBOARD_WHISPER_LANGUAGE",
                         "auto")
+TINYASR_DIR = _cfg("tinyasr_dir", "SHIPBOARD_TINYASR_DIR", "")
+TINYASR_LANG = _cfg("tinyasr_language", "SHIPBOARD_TINYASR_LANG", "ru")
 LIVE_LANGUAGE = _cfg("live_language", "SHIPBOARD_LIVE_LANGUAGE", "auto")
 IDLE_MARKER = Path(_cfg("idle_marker", "WHISPER_IDLE_MARKER",
                         "/tmp/whisper-local-last-use"))
@@ -367,6 +369,10 @@ _SETUP_SECTIONS = [
          "Whisper decode language", str, "auto / ru / en / ..."),
         ("live_language", "Playback language",
          "Recognition language for playback hotkeys", str, "auto / ru / en / ..."),
+        ("tinyasr_dir", "TinyASR directory",
+         "Trusted native build for microphone dictation. Leave empty for Whisper", str, "path"),
+        ("tinyasr_language", "TinyASR language",
+         "One recognition language per recording", str, "ru / en / uk"),
         ("prompt", "Prompt",
          "Optional initial hint sent with every request (domain vocabulary)",
          str, "text"),
@@ -478,6 +484,8 @@ def _field_defaults() -> dict:
         "whisper_container": "whisper-local",
         "whisper_language": "auto",
         "live_language": "auto",
+        "tinyasr_dir": "",
+        "tinyasr_language": "ru",
         "record_target": "default",
         "record_rate": 16000,
         "record_channels": 1,
