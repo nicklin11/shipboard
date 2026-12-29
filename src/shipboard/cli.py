@@ -22,7 +22,7 @@ from .config import (DAEMON_LOCK_PATH, LOCK_PATH, SCROLL_SEND_ENTER,
 from .daemon import _Daemon, run_record_cycle
 from .failed import list_failed
 from .locks import open_lock
-from .logstate import STATE_PATH, _daemon_running, _status_main
+from .logstate import STATE_PATH, _current_state, _daemon_running, _status_main
 from .setup_tui import _config_main, _setup_main, _tui_main
 from .stt import (segments_to_timestamped_text, transcribe, transcribe_segments)
 
@@ -128,6 +128,7 @@ class _Tee:
     def __init__(self, console, logfile):
         self.console = console
         self.logfile = logfile
+        self.shipboard_log_path = str(logfile.path.absolute())
 
     def __getattr__(self, name):
         return getattr(self.console, name)
@@ -147,8 +148,13 @@ def _logs_main(argv):
     parser.add_argument("path", nargs="?", type=Path, default=DEFAULT_LOG)
     args = parser.parse_args(argv)
     path = args.path.expanduser()
+    st = _current_state(_daemon_running())
+    if st.get("log_path") is None and "log_path" in st:
+        print("shipboard: file logging disabled. Enable with shipboard restart --log", file=sys.stderr)
+    elif st.get("log_path") and Path(st["log_path"]).resolve() != path.resolve():
+        print(f"shipboard: daemon is logging to {st['log_path']}", file=sys.stderr)
     if not path.is_file():
-        parser.error(f"no log at {path}. Start logging with shipboard --log")
+        parser.error(f"no log at {path}. Start logging with shipboard restart --log")
     try:
         return subprocess.run(["tail", "-n", "50", *(["-F"] if args.follow else []),
                                "--", str(path)]).returncode
@@ -169,7 +175,7 @@ def _spawn_daemon(logfile):
     )
 
 
-def _restart_daemon(logfile=None) -> str:
+def _restart_daemon(logfile=None, *, no_log=False) -> str:
     try:
         action = "is-active" if logfile else "restart"
         r = subprocess.run(
@@ -183,6 +189,15 @@ def _restart_daemon(logfile=None) -> str:
             return "restarted via systemd"
     except (OSError, subprocess.TimeoutExpired):
         pass
+    # Validate the default destination before interrupting the old daemon.
+    # An explicit file is already open in the CLI caller.
+    if logfile is None and not no_log:
+        with _open_log(DEFAULT_LOG, argparse.ArgumentParser(prog="shipboard restart")) as default:
+            return _replace_detached(default)
+    return _replace_detached(logfile)
+
+
+def _replace_detached(logfile):
     for pid in _daemon_pids():
         try:
             os.kill(pid, signal.SIGTERM)
@@ -254,9 +269,9 @@ def _stop_daemon() -> int:
     return 0
 
 
-def _restart_main(logfile=None) -> int:
+def _restart_main(logfile=None, *, no_log=False) -> int:
     """Restart the daemon (the `restart` subcommand)."""
-    print(f"shipboard: {_restart_daemon(logfile)}")
+    print(f"shipboard: {_restart_daemon(logfile, no_log=no_log)}")
     return 0
 
 
@@ -409,11 +424,16 @@ def main() -> int:
         return _logs_main(sys.argv[2:])
     if sys.argv[1:2] in (["daemon"], ["start"], ["restart"]):
         parser = argparse.ArgumentParser(prog=f"shipboard {sys.argv[1]}")
-        _add_log_option(parser)
+        group = parser.add_mutually_exclusive_group()
+        _add_log_option(group)
+        group.add_argument("--no-log", action="store_true",
+                           help="disable default file logging for this detached run")
         args = parser.parse_args(sys.argv[2:])
+        if sys.argv[1] != "restart" and args.log is None and not args.no_log:
+            args.log = DEFAULT_LOG
         with _open_log(args.log, parser) as logfile:
             if sys.argv[1] == "restart":
-                return _restart_main(logfile)
+                return _restart_main(logfile, no_log=args.no_log)
             return _start_daemon(logfile)
     if sys.argv[1:2] == ["stop"]:
         return _stop_daemon()

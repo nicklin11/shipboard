@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -44,7 +45,8 @@ def _write_state(**fields: object) -> None:
         if fields.get("state") == "running":
             _snapshot.clear()
             _last_sample.clear()
-            _snapshot.update(listener="starting" if WAKEWORD_ENABLED else "disabled",
+            _snapshot.update(log_path=getattr(sys.stdout, "shipboard_log_path", None),
+                             listener="starting" if WAKEWORD_ENABLED else "disabled",
                              source=RECORD_TARGET or "default", maximum=MAX_HOLD)
         if "state" in fields:
             for key in ("trigger", "started", "meter", "generation"):
@@ -133,6 +135,8 @@ def _status_main(verbose=False) -> int:
     st = _current_state(running)
     now = time.monotonic()
     print(f"daemon:    {'running' if running else 'stopped'}")
+    if running:
+        print(f"file log:  {st.get('log_path', 'unknown') or 'disabled'}")
     print(f"config:    {DEFAULT_CONFIG_PATH}")
     mic = f"TinyASR ({TINYASR_LANG}, CPU)" if TINYASR_DIR else WHISPER_URL
     print(f"stt:       {mic}")

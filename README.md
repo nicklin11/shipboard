@@ -328,13 +328,16 @@ if enabled. Confirm one completion per session and no injected keys.
 
 ```bash
 shipboard --log                    # foreground, print and save
-shipboard restart --log            # restart detached with file logging
+shipboard restart                  # detached, with file logging by default
+shipboard start --no-log           # disable file logging for this run
 shipboard logs                     # show the last 50 lines
 shipboard logs -f                  # keep following, Ctrl+C exits the viewer
 ```
 
 Choose one launch command. Restarting interrupts an active recording.
-Logging is opt-in for each launch. The default file is
+Detached `start`, `daemon` and `restart` log by default. Use `--no-log` on
+each launch to opt out. Foreground runs require `--log` to save a file.
+Check `shipboard status` for the active path. The default file is
 `~/.local/state/shipboard/daemon.log` next to the state file.
 Pass a custom path with `shipboard start --log ~/voice.log` and read it
 with `shipboard logs -f ~/voice.log`. The `daemon` alias also accepts
