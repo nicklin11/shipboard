@@ -10,7 +10,9 @@ record → whisper → clipboard → paste → Enter.
 
 [TinyASR microphone streaming](contrib/tinyasr/README.md) is available for manual validation as the planned primary dictation path.
 
-Everything runs locally — no cloud, no audio leaves your machine.
+By default everything runs locally — no cloud, no audio leaves your machine.
+If you explicitly configure a remote Whisper/proxy endpoint (for example a
+Tailscale address), audio/transcripts go to that host over that network.
 
 ```
 ┌────────────┐  evdev   ┌──────────────┐  pw-record  ┌──────────────┐
@@ -114,8 +116,10 @@ To obtain optional components from the same reviewed checkout:
 For source development in that checkout, `pip install -e .` works with the same commands.
 
 `backend up` is idempotent: it creates the external volume if missing, starts
-the container, waits on the healthcheck, installs and enables the proxy and
-idle-stop units, and writes `whisper_url` / `whisper_health_url` into
+the container, waits on the healthcheck, installs the proxy/idle-stop units and
+the `shipboard.service` user unit (enables proxy + idle-stop timer, restarts
+the proxy; the daemon unit is installed but not enabled), and writes
+`whisper_url` / `whisper_health_url` into
 `~/.config/shipboard/shipboard.toml` (add `--no-config` to skip that).
 Working from a checkout instead? `pip install -e .` and the same commands apply.
 
@@ -141,8 +145,11 @@ Upgrade while idle (no active recording/transcription). Before changing files:
    `shipboard stop`, or `systemctl --user stop shipboard` if you use the
    service. Issue #36 changed lock paths, so do not run old and new daemons at
    once.
-3. Inspect explicit locks/state in `~/.local/state/shipboard/` and remove only
-   stale locks after confirming no Shipboard process is running.
+3. Inspect explicit locks/state: daemon/record locks live under
+   `$XDG_RUNTIME_DIR/shipboard/` (or `/tmp/shipboard-<uid>/` when
+   `XDG_RUNTIME_DIR` is unset), while state/logs/failed audio live under
+   `~/.local/state/shipboard/`. Remove only stale lock files after confirming no
+   Shipboard process is running.
 4. Inspect config before restart: proxy URLs (old examples used port `10300`;
    current default is `10301`), key bindings, and all Enter/wake settings
    (issue #81). Keep local-only setups on `127.0.0.1` unless you intentionally
@@ -152,7 +159,7 @@ Install the new reviewed artifact, then refresh rendered units:
 
 ```bash
 pipx install --force ./dist/shipboard-<new-version>-py3-none-any.whl
-shipboard backend up --host 127.0.0.1   # or your explicit trusted host; rewrites proxy units
+shipboard backend up --host 127.0.0.1   # or your explicit trusted host; rewrites proxy/idle-stop/daemon units
 systemctl --user daemon-reload
 systemctl --user restart shipboard       # or: shipboard restart
 ```
@@ -170,8 +177,10 @@ clean desktop before sign-off.
 
 **Rollback:** stop the new version, reinstall the previous reviewed package or
 wheel (`pipx install --force ./<previous-wheel>.whl`), restore the backed-up
-TOML and any rendered units/drop-ins, run `systemctl --user daemon-reload`,
-then restart and repeat `doctor`/`status -v`/copy-only checks. Preserve existing
+TOML and any rendered units/drop-ins under `~/.config/systemd/user/`, run
+`systemctl --user daemon-reload`, then start the old version with its original
+supervisor (`systemctl --user restart shipboard` or `shipboard restart`) and
+repeat `doctor`/`status -v`/copy-only checks. Preserve existing
 tag `v0.1.0`; do not move or delete it.
 
 
