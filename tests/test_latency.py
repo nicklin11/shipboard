@@ -29,9 +29,9 @@ model.finish.return_value = event("replace", revision)
 stream = tinyasr.Stream(model, 1)
 stream.timing = trace
 with (patch.dict(sys.modules, numpy=Mock()),
-      patch.object(realtime, "focus", return_value="secret"),
+      patch.object(realtime, "focus", return_value=("secret", 42)),
       patch.object(realtime, "copy_to_clipboard") as copy,
-      patch.object(realtime, "send_keys") as keys):
+      patch.object(realtime, "Editor") as editor):
     output = realtime.Output()
     output.timing = trace
     for seq in range(1, 9):
@@ -41,13 +41,13 @@ with (patch.dict(sys.modules, numpy=Mock()),
             output.preview(draft)
         else:
             assert draft is None
-    assert not output.finish(stream.update(), False)
-    assert keys.call_count == 1
+    assert output.finish(stream.update(), False)
+    assert editor.return_value.replace.call_count == 3
     copy.assert_called_with(revision)
 
 assert lines[0].endswith("us=1000 frame=1 stage=push")
 assert lines[1].endswith("us=2000 frame=1 stage=pushed")
-assert any("frame=4 stage=prefix_mismatch" in line for line in lines)
+assert any("frame=3 stage=rendered" in line for line in lines)
 assert any("frame=5 stage=commit" in line for line in lines)
 assert any("frame=6 stage=replace" in line for line in lines)
 assert not any("secret" in line or "private" in line for line in lines)
@@ -59,7 +59,7 @@ assert lines[-1].endswith("stage=push")
 # Hold the preview worker to make coalescing deterministic.
 lines.clear()
 trace.remaining = 20
-with patch.object(realtime, "focus", return_value=7):
+with patch.object(realtime, "focus", return_value=(7, 42)):
     output = realtime.Output()
     output.timing = trace
     output.worker = Mock()

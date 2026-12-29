@@ -1,27 +1,26 @@
-"""Append stable microphone prefixes, with no destructive draft rewrites."""
+"""Reconcile microphone drafts only inside a verified editable range."""
 import json
 import os
 import subprocess
-import time
 import threading
 
-from .actions import copy_to_clipboard, normalize_text, send_keys
+from .actions import copy_to_clipboard, normalize_text
 from .config import DRY_RUN
-from .live import check_paste_combo
+from .editable import Editor
 from .stt import _strip_credits
 
 
 def focus():
     if not os.getenv("NIRI_SOCKET"):
-        return None  # Same focused-window semantics as live --paste.
+        return None
     try:
         window = json.loads(subprocess.check_output(
             ["niri", "msg", "-j", "focused-window"], timeout=0.4))
         if window:
-            return window["id"]
+            return window["id"], window["pid"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
-    raise RuntimeError("Cannot verify focused window")
+    return None
 
 
 def clean(text):
@@ -32,9 +31,15 @@ def clean(text):
 class Output:
     def __init__(self, *, deferred=False):
         self.deferred = deferred
-        check_paste_combo()
-        self.target = focus()
-        self.previous = ""
+        self.target = None if DRY_RUN else focus()
+        self.editor = None
+        if self.target and self.target[1]:
+            try:
+                self.editor = Editor(self.target[1])
+            except OSError:
+                pass
+        self.finished = False
+        self.cancel = threading.Event()
         self.written = ""
         self.blocked = False
         self.condition = threading.Condition()
@@ -84,81 +89,66 @@ class Output:
             self._mark("preview")
             self.preview(draft)
 
-    def close(self):
+    def seal(self):
         with self.condition:
             if self.timing and not self.closed and self.pending is not None:
                 self.timing.mark("skip_closing", self.pending_seq)
             self.closed = True
             self.condition.notify()
+
+    def close(self):
+        self.seal()
         if self.worker:
             self.worker.join()
+        if self.editor:
+            self.editor.close()
+            self.editor = None
 
-    def append(self, text, enter):
-        if self.blocked or DRY_RUN:
-            self._mark("blocked" if self.blocked else "dry_run")
-            return False
-        if not text.startswith(self.written):
-            self._mark("prefix_mismatch")
-            # A temporary revision may settle back on the pasted prefix.
-            return False
-        suffix = text[len(self.written):]
-        if not suffix:
-            self._mark("unchanged")
+    def render(self, text, enter=False):
+        if DRY_RUN or self.blocked or self.cancel.is_set():
             return False
         try:
-            if focus() != self.target:
-                self._mark("focus_changed")
+            if not self.editor or focus() != self.target:
+                self._mark("unverified")
                 self.blocked = True
                 return False
-            self._mark("copy")
-            copy_to_clipboard(suffix)
-            self._mark("copied")
-            if focus() != self.target:
-                self._mark("focus_changed")
-                self.blocked = True
-                return False
-            self._mark("paste")
-            send_keys(enter=enter)
-            self._mark("injected")
+            self._mark("replace_range")
+            self.editor.replace(self.written, text)
             self.written = text
+            self._mark("rendered")
+            if enter:
+                if self.cancel.is_set() or focus() != self.target:
+                    return False
+                self.editor.enter(text)
             return True
         except Exception:
             self._mark("output_error")
-            # Delivery may already have happened. Never retry an uncertain paste.
             self.blocked = True
             return False
 
     def preview(self, draft):
-        # Wait for agreement across updates and keep the mutable tail for finalization.
         text = clean(draft)
-        common = os.path.commonprefix((self.previous, text))
-        # Show the first few words promptly, then allow for longer revisions.
-        count = len(common.split())
-        tail = min(6, max(2, count - 3))
-        if count > tail:
-            stable = common.rsplit(" ", tail)[0].rstrip(".,!?:;…")
-            if len(stable) > len(self.written):
-                self.append(stable, False)
-            else:
-                self._mark("no_growth")
-        else:
-            self._mark("withheld")
-        self.previous = text
+        if not self.closed and text != self.written:
+            self.render(text)
 
     def finish(self, text, enter):
-        if self.timing:
-            self.timing.mark("drain")
-        self.close()
+        if self.finished:
+            return False
+        self.finished = True
+        self._mark("drain")
+        self.seal()
+        if self.worker:
+            self.worker.join()
         self.seq = 0
         self._mark("final")
-        text = clean(text)
-        if not text:
-            raise RuntimeError("Nothing recognized")
-        sent = self.append(text, enter)
-        if sent:
-            time.sleep(0.1)  # let the application read the last clipboard fragment
-        if not DRY_RUN:
-            self._mark("final_copy")
-            copy_to_clipboard(text)
-            self._mark("final_copied")
-        return sent
+        try:
+            text = clean(text)
+            if not text:
+                raise RuntimeError("Nothing recognized")
+            if not DRY_RUN and not self.cancel.is_set():
+                self._mark("final_copy")
+                copy_to_clipboard(text)
+                self._mark("final_copied")
+            return self.render(text, enter)
+        finally:
+            self.close()

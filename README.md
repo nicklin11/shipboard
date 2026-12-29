@@ -92,13 +92,26 @@ With [TinyASR](contrib/tinyasr/README.md) configured, add
 Use a distinctive phrase to avoid unintended sends. Settings are available in
 `shipboard setup`. Restart after editing TOML.
 
-Repeated drafts paste matching prefixes into the focused window, holding back
-two to six words for corrections. At stop the remaining text is pasted once,
-`both_send_enter` controls submission, and the full result goes to the clipboard.
-Keep the same field focused and avoid typing or switching panes. On Niri a
-detected window change suppresses further injection. Other desktops follow focus.
-If a final revision conflicts with inserted text or injection fails, review the draft
-and replace it from the clipboard. Shipboard never erases earlier input.
+Each new hypothesis replaces the current draft, including corrections and
+deletions. Slow editors skip obsolete drafts. At release Shipboard copies
+the complete result and reconciles the field once. With `both_send_enter`
+enabled it requests the field's own Activate action once, even if the draft
+already matches. No global keys are sent for this mode.
+
+Inline editing requires Niri and a focused plain text field exposing AT-SPI
+Text and EditableText through the window's process. The helper uses
+`/usr/bin/python3` with PyGObject and Atspi 2.0. It reads up to 65,536
+characters of surrounding text in memory to check the caret, selection and
+both sides of the draft. It never logs that text. GTK entries can support
+this. Expect clipboard-only delivery in terminals, browser processes without
+a matching accessible field, other compositors and unsupported editors.
+If a check fails or Activate is unavailable, review any existing draft before
+pasting. Ordinary recording and manual paste still use the configured shortcut.
+
+Keep focus and the cursor still. Checks are snapshots, so movement away and
+back between checks can be missed. AT-SPI deletion and insertion are separate
+calls. Concurrent edits or application failure can interrupt a replacement.
+Shipboard stops on uncertainty and never retries a failed operation.
 
 TinyASR buffers up to 64 microphone chunks while the decoder is busy.
 Stopping at capacity still lets the decoder process every queued chunk.

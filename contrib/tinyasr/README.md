@@ -90,8 +90,8 @@ and may be sensitive. Tracing defaults off. Each attempt emits at most
 Match by session and frame. Times are monotonic microseconds from session
 start (add start_us to compare attempts). Capture is the PCM feed after WAV
 write, every 2560 bytes at 16 kHz mono s16, normally 80 ms. Compare capture
-to dequeue, push to pushed, submitted to preview, copy to copied and paste
-to injected. The latter measures the call only. Frame zero covers session
+to dequeue, push to pushed, submitted to preview, final_copy to final_copied and replace_range
+to rendered. The latter measures the call only. Frame zero covers session
 events and final output. Compare queued to processing for FIFO wait and
 drain to final for outstanding previews. Release marks the owner stopping
 capture, not a physical key timestamp.
@@ -108,8 +108,8 @@ echo 'Сегодня утром мы пошли гулять в парк и ув
 PYTHONPATH=src python contrib/tinyasr/latency.py "$ROOT" 5 fixture.wav > timing.log
 ```
 
-The offscreen Qt editor uses its own clipboard and synchronous paste.
-`pixels` marks a changed viewport image after paste. This excludes real
+The offscreen Qt editor uses its own clipboard and synchronous range edits.
+`pixels` marks a changed viewport image after editing. This excludes real
 hotkeys, microphone, desktop clipboard, compositor and daemon FIFO.
-Compare first partial (possibly empty), emit, paste and pixels to speech,
+Compare first partial (possibly empty), emit, replace_range and pixels to speech,
 pixels to pause/resume, and complete to release. Use the same WAV across trials.

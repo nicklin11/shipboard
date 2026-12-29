@@ -17,11 +17,17 @@ from shipboard.latency import Trace
 
 class Editor(QPlainTextEdit):
     copy_request = pyqtSignal(str)
-    paste_request = pyqtSignal()
+    edit_request = pyqtSignal(str, str)
 
-    def paste_and_render(self):
+    def edit_and_render(self, old, new):
         before = self.viewport().grab().toImage()
-        self.paste()
+        assert self.toPlainText() == "L" + old + "R"
+        cursor = self.textCursor()
+        cursor.setPosition(1)
+        cursor.setPosition(self.document().characterCount() - 2, cursor.MoveMode.KeepAnchor)
+        cursor.insertText(new)
+        self.setTextCursor(cursor)
+        assert self.toPlainText() == "L" + new + "R"
         if self.viewport().grab().toImage() != before:
             self.trace.mark("pixels", self.output.seq)
 
@@ -42,7 +48,7 @@ def replay(engine, editor, pcm):
             deadline += len(frame) / 32000
             time.sleep(max(0, deadline - time.monotonic()))
     trace.mark("release")
-    out.finish(worker.finish(), False)
+    assert out.finish(worker.finish(), False)
     trace.mark("complete")
 
 
@@ -55,17 +61,18 @@ if __name__ == "__main__":
     editor.show()
     blocking = Qt.ConnectionType.BlockingQueuedConnection
     editor.copy_request.connect(lambda text: app.clipboard().setText(text), blocking)
-    editor.paste_request.connect(editor.paste_and_render, blocking)
+    editor.edit_request.connect(editor.edit_and_render, blocking)
     engine = tinyasr.Engine(Path(sys.argv[1]), "ru")
     pcm = subprocess.check_output(
         ["ffmpeg", "-loglevel", "error", "-i", sys.argv[3], "-ar", "16000",
          "-ac", "1", "-f", "s16le", "-"])
     with (ThreadPoolExecutor(1) as pool,
-          patch.object(realtime, "focus", return_value=1),
+          patch.object(realtime, "focus", return_value=(1, 1)),
           patch.object(realtime, "copy_to_clipboard", editor.copy_request.emit),
-          patch.object(realtime, "send_keys", lambda enter: editor.paste_request.emit())):
+          patch.object(realtime, "Editor") as factory):
+        factory.return_value.replace.side_effect = editor.edit_request.emit
         for _ in range(int(sys.argv[2])):
-            editor.clear()
+            editor.setPlainText("LR")
             editor.trace = Trace(uuid4().hex)
             task = pool.submit(replay, engine, editor, pcm)
             while not task.done():

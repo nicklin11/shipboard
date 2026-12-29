@@ -5,30 +5,67 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from shipboard import realtime
 
-with (patch.object(realtime, "focus", return_value=7) as focus,
-      patch.object(realtime, "send_keys") as keys,
+from shipboard.editable import Range
+
+
+class Field:
+    text = "L|R"
+    caret = 1
+
+    def snapshot(self):
+        return self.text, self.caret
+
+    def delete(self, start, end):
+        self.text = self.text[:start] + self.text[end:]
+        self.caret = start
+
+    def insert(self, start, text):
+        self.text = self.text[:start] + text + self.text[start:]
+        self.caret = start + len(text)
+
+
+with (patch.object(realtime, "focus", return_value=(7, 42)) as focus,
+      patch.object(realtime, "Editor") as factory,
       patch.object(realtime, "copy_to_clipboard") as copy):
-    for outcome in ("sent", "changed", "revised"):
-        keys.reset_mock()
+    for outcome in ("sent", "changed", "moved", "typed", "failed", "cancelled"):
+        factory.reset_mock()
         copy.reset_mock()
-        focus.return_value = 7
+        focus.return_value = (7, 42)
+        field = Field()
+        editor = factory.return_value
+        editor.replace.side_effect = Range(field).replace
         out = realtime.Output()
-        for word in ("five", "six", "eight"):
-            out.preview("one two three four " + word)
-        assert keys.called and not keys.call_args.kwargs["enter"]
-        out.preview("temporary revision with a different beginning")
-        out.preview("temporary revision with a different beginning")
-        assert not out.blocked
+        for draft in ["wrong", "right", "wrong", "Привет!", "а́", "🙃", "", "a   b",
+                      *["исправлено " + "слово " * n for n in range(20)]]:
+            out.preview(draft)
+            assert field.text == "L" + realtime.clean(draft) + "|R"
         if outcome == "changed":
-            focus.return_value = 8
-        final = "new text" if outcome == "revised" else "one two three four seven"
+            focus.return_value = (8, 42)
+        elif outcome == "moved":
+            field.caret -= 1
+        elif outcome == "typed":
+            field.text += "!"
+        elif outcome == "failed":
+            editor.replace.side_effect = RuntimeError()
+            out.preview("bad")
+            editor.replace.reset_mock()
+        elif outcome == "cancelled":
+            out.cancel.set()
+        before = field.text
+        final = out.written if outcome == "sent" else "new text"
         assert out.finish(final, True) == (outcome == "sent")
-        assert copy.call_args.args == (final,)
-        if outcome == "sent":
-            assert "".join(c.args[0] for c in copy.call_args_list[:-1]) == final
-            assert keys.call_count == 2 and keys.call_args.kwargs["enter"]
+        assert not out.finish(final, True)
+        assert field.text == before
+        if outcome == "cancelled":
+            copy.assert_not_called()
         else:
-            assert keys.call_count == 1
+            copy.assert_called_once_with(final)
+        if outcome == "sent":
+            editor.enter.assert_called_once_with(final)
+        else:
+            editor.enter.assert_not_called()
+        if outcome == "failed":
+            editor.replace.assert_not_called()
 
 from io import BytesIO
 from shipboard import config, tinyasr
@@ -48,7 +85,7 @@ with (patch.object(config, "TINYASR_DIR", "/fixture"),
 # A blocked paste must leave recognition free to enqueue newer previews.
 from threading import Event
 started, release = Event(), Event()
-with patch.object(realtime, "focus", return_value=7):
+with patch.object(realtime, "focus", return_value=None):
     out = realtime.Output()
     drafts = []
 
