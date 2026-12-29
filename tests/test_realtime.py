@@ -138,4 +138,11 @@ except RuntimeError:
 else:
     raise AssertionError("Password field accepted")
 node.insert_text.assert_not_called()
+try:
+    owned.replace("", None)
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Password field activated")
+node.do_action.assert_not_called()
 assert api.Text.get_text.call_count == 1

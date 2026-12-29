@@ -377,7 +377,8 @@ class _Daemon:
                     timing.mark("reject_lock")
                 self._notice("Recording busy — try again after delivery")
                 return False
-            output = Output(deferred=bool(self._jobs)) if realtime else None
+            output = Output(deferred=bool(self._jobs),
+                            allow_ime=not (mode == "hold" and BOTH_SEND_ENTER)) if realtime else None
             if output:
                 output.timing = timing
                 output.cancel = self._stop_event
