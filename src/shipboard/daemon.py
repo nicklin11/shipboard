@@ -252,6 +252,7 @@ class _Recording:
     recognition: Recognition | None = None
     output: Output | None = None
     timing: latency.Trace | None = None
+    draft_lock: IO | None = None
 
     def trace(self, event: str) -> None:
         elapsed = time.monotonic() - self.started
@@ -333,6 +334,10 @@ class _Daemon:
                       wake: bool = False, autosend: bool = False, realtime: bool = False) -> bool:
         session_id = uuid4().hex
         timing = latency.enabled(session_id)
+        if self._finalizing or self._jobs:
+            self._reap_processing()
+        if self._finalizing and not self._stop_event.is_set():
+            self._notice("Recorder still stopping — press again")
         if self.view.busy or self._stop_event.is_set():
             if timing:
                 timing.mark("reject_shutdown" if self._stop_event.is_set() else "reject_busy")
@@ -348,26 +353,30 @@ class _Daemon:
         # (foreign-owned lock file, forced-but-missing backend, no pw-record)
         # release what was taken and report, instead of leaking the flock/tmp
         # dir and propagating out of run() into a systemd crash loop.
-        lock_fh = None
+        lock_fh = draft_lock = None
         tmp_dir: Path | None = None
         recognition = None
         try:
             if realtime and not self._engine:
                 raise RuntimeError("realtime_send requires tinyasr_dir")
-            # A draft owns the clipboard from first preview through final paste.
-            # Older FIFO jobs hold shared locks until their delivery completes.
+            # All captures exclude CLI writers. Drafts also exclude manual
+            # paste, but share admission with each other behind the FIFO.
             lock_fh = open_lock(LOCK_PATH)
             try:
-                access = fcntl.LOCK_EX if realtime else fcntl.LOCK_SH
-                fcntl.flock(lock_fh, access | fcntl.LOCK_NB)
+                fcntl.flock(lock_fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if realtime:
+                    draft_lock = open_lock(f"{LOCK_PATH}.draft")
+                    fcntl.flock(draft_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except OSError:
+                if draft_lock:
+                    draft_lock.close()
                 lock_fh.close()
                 lock_fh = None
                 if timing:
                     timing.mark("reject_lock")
                 self._notice("Recording busy — try again after delivery")
                 return False
-            output = Output() if realtime else None
+            output = Output(deferred=bool(self._jobs)) if realtime else None
             if output:
                 output.timing = timing
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
@@ -399,6 +408,8 @@ class _Daemon:
             if timing:
                 timing.mark("reject_start")
             _log(f"record start failed: {type(exc).__name__}")
+            if draft_lock:
+                draft_lock.close()
             if lock_fh is not None:
                 try:
                     lock_fh.close()
@@ -412,7 +423,7 @@ class _Daemon:
         trigger = "wake" if wake else "playback" if playback else "key"
         session = _Recording(trigger, mode or ("realtime_send" if realtime else "record_send" if autosend else "record"),
                              key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, session_id,
-                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output, timing)
+                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output, timing, draft_lock)
         if timing:
             timing.mark("admitted")
         self._session = session
@@ -466,11 +477,10 @@ class _Daemon:
                 continue
             if isinstance(event, Stop):
                 self._finish_record(generation=event.generation, reason=event.reason)
-            elif not self.view.busy:
-                if isinstance(event, WakeStart):
-                    self._start_record(wake=True, autosend=event.autosend, realtime=event.realtime)
-                elif isinstance(event, Paste):
-                    self._manual.submit(self._paste, event.enter)
+            elif isinstance(event, WakeStart) and (not self.view.busy or self._finalizing):
+                self._start_record(wake=True, autosend=event.autosend, realtime=event.realtime)
+            elif isinstance(event, Paste) and not self.view.busy:
+                self._manual.submit(self._paste, event.enter)
 
     def _take_record(self) -> _Recording | None:
         session, self._session = self._session, None
@@ -534,6 +544,11 @@ class _Daemon:
             except Exception as exc:
                 _log(f"record processing failed: {type(exc).__name__}")
                 outcome = "error"
+        # Only a still-recording successor needs previews. Stopped jobs
+        # deliver their final text directly on the single FIFO worker.
+        if (outcome is not None and not self._jobs and not self._stop_event.is_set()
+                and self._session and self._session.output):
+            self._session.output.activate()
         pending = self._finalizing
         if pending and pending.stopped.done():
             session = pending.session
@@ -573,6 +588,8 @@ class _Daemon:
             session.trace(f"cleanup_error={type(exc).__name__}")
         finally:
             try:
+                if session.draft_lock:
+                    session.draft_lock.close()
                 session.lock.close()
             except OSError as exc:
                 session.trace(f"lock_error={type(exc).__name__}")
