@@ -30,7 +30,8 @@ def clean(text):
 
 
 class Output:
-    def __init__(self):
+    def __init__(self, *, deferred=False):
+        self.deferred = deferred
         check_paste_combo()
         self.target = focus()
         self.previous = ""
@@ -67,10 +68,15 @@ class Output:
                 self.worker.start()
             self.condition.notify()
 
+    def activate(self):
+        with self.condition:
+            self.deferred = False
+            self.condition.notify()
+
     def _run(self):
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: self.closed or self.pending is not None)
+                self.condition.wait_for(lambda: self.closed or (not self.deferred and self.pending is not None))
                 if self.closed:
                     return
                 self.seq = self.pending_seq

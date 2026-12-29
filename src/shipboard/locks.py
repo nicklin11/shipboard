@@ -57,6 +57,7 @@ def manual_paste(path, send, *, enter, cancel=None):
     # Share admission with daemon dictation, exclude live and one-shot writers.
     with open_lock(path) as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        with delivery_lock(path, cancel):
+        with open_lock(f"{path}.draft") as draft, delivery_lock(path, cancel):
+            fcntl.flock(draft, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if cancel is None or not cancel.is_set():
                 send(enter=enter)

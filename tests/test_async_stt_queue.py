@@ -12,7 +12,7 @@ import pytest
 from queue_helpers import complete, handoff
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from shipboard import cli, daemon as sb, failed, logstate, stt
+from shipboard import cli, daemon as sb, failed, logstate, realtime, stt
 
 
 @pytest.fixture
@@ -327,55 +327,14 @@ def test_failed_handoff_releases_slot_and_saves_audio(daemon, monkeypatch, stage
     stt.copy_to_clipboard.assert_called_once_with("B")
 
 
-def test_realtime_excludes_pending_delivery_and_manual_paste(daemon, monkeypatch):
-    d = daemon
-    started, resume = block(stt.transcribe)
-    try:
-        capture(d)
-        assert started.wait(3)
-        d._engine = Mock()
-        assert not d._start_record(realtime=True)
-    finally:
-        resume.set()
-    assert complete(d) == "copied"
-
-    output = Mock()
-    worker = Mock()
-    worker.finish.return_value = "final"
-    factory = Mock(return_value=worker)
+def setup_realtime(d, monkeypatch):
+    d._engine = Mock()
+    factory = Mock(side_effect=lambda *args: Mock())
     monkeypatch.setattr(sb, "Recognition", factory)
-    monkeypatch.setattr(sb, "Output", Mock(return_value=output))
-    proc = Mock(error=None)
-    proc.poll.return_value = 0
-
-    def record(wav, recognition):
-        wav.write_bytes(b"sample")
-        return proc
-
-    monkeypatch.setattr(sb, "start_recording", record)
-    d.requests.put(sb.WakeStart(d.view.generation, False, realtime=True))
-    d._drain_requests()
-    preview = factory.call_args.args[1]
-    preview("draft")
-    d._paste(False)
-    sb.send_keys.assert_not_called()
-    d._finish_record()
-    preview("late")
-    assert complete(d) == "sent"
-    output.submit.assert_called_once_with("draft")
-    output.finish.assert_called_once_with("final", False)
-    worker.end_input.assert_called_once()
-    stt.copy_to_clipboard.assert_called_once_with("A")
-
-
-def test_realtime_admission_trace_during_delivery(daemon, monkeypatch):
-    lines = []
-    monkeypatch.setattr(sb.latency, "enabled", lambda sid: sb.latency.Trace(sid, sink=lines.append))
-    daemon._engine = Mock()
-    output = Mock()
-    started, release = block(output.finish)
-    monkeypatch.setattr(sb, "Output", Mock(return_value=output))
-    monkeypatch.setattr(sb, "Recognition", Mock())
+    monkeypatch.setattr(realtime, "focus", Mock(return_value=7))
+    monkeypatch.setattr(realtime, "send_keys", Mock())
+    monkeypatch.setattr(realtime, "copy_to_clipboard", Mock())
+    monkeypatch.setattr(realtime, "DRY_RUN", False)
 
     def record(wav, recognition):
         wav.write_bytes(b"sample")
@@ -384,13 +343,124 @@ def test_realtime_admission_trace_during_delivery(daemon, monkeypatch):
         return proc
 
     monkeypatch.setattr(sb, "start_recording", record)
+    return factory
+
+
+def test_wake_draft_waits_for_ordinary_delivery(daemon, monkeypatch):
+    d = daemon
+    started, resume = block(stt.transcribe)
+    try:
+        capture(d)
+        assert started.wait(3)
+        factory = setup_realtime(d, monkeypatch)
+        d.requests.put(sb.WakeStart(d.view.generation, False, realtime=True))
+        d._drain_requests()
+        b = d._session
+        b.recognition.finish.return_value = "final"
+        preview = factory.call_args.args[1]
+        shown = threading.Event()
+        b.output.preview = Mock(side_effect=lambda draft: shown.set())
+        preview("old")
+        preview("latest")
+        d._paste(False)
+        sb.send_keys.assert_not_called()
+        assert b.output.deferred and b.output.pending == "latest"
+    finally:
+        resume.set()
+    assert complete(d) == "copied"
+    assert shown.wait(3)
+    d._finish_record()
+    preview("late")
+    assert complete(d) == "sent"
+    b.output.preview.assert_called_once_with("latest")
+    b.recognition.end_input.assert_called_once()
+    realtime.send_keys.assert_called_once_with(enter=False)
+    stt.copy_to_clipboard.assert_called_once_with("A")
+    d._paste(False)
+    sb.send_keys.assert_called_once_with(enter=False)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_realtime_admission_trace_during_delivery(daemon, monkeypatch, changed):
+    lines = []
+    monkeypatch.setattr(sb.latency, "enabled", lambda sid: sb.latency.Trace(sid, sink=lines.append))
+    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", True)
+    factory = setup_realtime(daemon, monkeypatch)
+    factory.side_effect = [Mock(**{"finish.return_value": text}) for text in ("first", "second")]
+    started, release = block(realtime.send_keys)
     try:
         a = capture(daemon, realtime=True)
         assert started.wait(3)
+        assert daemon._start_record(realtime=True)
+        b = daemon._session
+        b.recognition.seq = 1
+        factory.call_args.args[1]("draft")
+        assert b.output.deferred and b.output.pending == "draft"
+        daemon._finish_record()
+        handoff(daemon)
+        capture(daemon, "third", playback=True)
         assert not daemon._start_record(realtime=True)
-        assert lines[-1].endswith("stage=reject_lock") and a.id not in lines[-1]
+        assert lines[-1].endswith("stage=reject_full")
+        realtime.copy_to_clipboard.assert_called_once_with("first")
+        b.recognition.finish.assert_not_called()
+        if changed:
+            realtime.focus.return_value = 8
     finally:
         release.set()
-    complete(daemon)
-    assert [line.split("stage=")[1] for line in lines if a.id in line] == [
-        "admitted", "release", "queued", "processing", "complete"]
+    assert complete(daemon) == "copied"
+    assert realtime.send_keys.call_args_list == [call(enter=True)] * (1 if changed else 2)
+    assert realtime.copy_to_clipboard.call_args_list == (
+        [call("first")] * 2 + [call("second")] * (1 if changed else 2))
+    stt.copy_to_clipboard.assert_called_once_with("third")
+    assert a.draft_lock.closed and b.draft_lock.closed
+    assert any(a.id in line and line.endswith("stage=complete") for line in lines)
+
+
+def test_shutdown_discards_deferred_draft(daemon, monkeypatch):
+    started, release = block(stt.transcribe)
+    try:
+        capture(daemon)
+        assert started.wait(3)
+        factory = setup_realtime(daemon, monkeypatch)
+        assert daemon._start_record(realtime=True)
+        b = daemon._session
+        factory.call_args.args[1]("pending")
+        assert b.output.pending == "pending"
+        daemon._finish_record()
+        handoff(daemon)
+        with ThreadPoolExecutor(1) as pool:
+            stopping = pool.submit(daemon.shutdown)
+            try:
+                assert daemon._stop_event.wait(3)
+            finally:
+                release.set()
+            stopping.result(3)
+    finally:
+        release.set()
+    assert b.output.closed and b.draft_lock.closed and not b.directory.exists()
+    realtime.send_keys.assert_not_called()
+    realtime.copy_to_clipboard.assert_not_called()
+
+
+def test_hold_released_during_teardown_is_not_replayed(daemon, monkeypatch):
+    d = daemon
+    monkeypatch.setattr(d, "_binding_for", lambda code: {
+        "key": "rightalt", "hold": "realtime_send", "tap": "paste", "hold_threshold": .1})
+    monkeypatch.setattr(sb, "_still_pressed", lambda devices, code: True)
+    started, release = block(sb.stop_recording)
+    assert d._start_record()
+    d._finish_record()
+    try:
+        assert started.wait(3)
+        d._on_key_press(100, 1)
+        d._expire_pending_holds(1.2, [])
+        d._on_key_release(100, 1.3)
+        d._notices.submit(lambda: None).result(3)
+        assert "still stopping" in sb._notify.call_args.args[1]
+    finally:
+        release.set()
+    complete(d)
+    d._expire_pending_holds(2, [])
+    d._manual.submit(lambda: None).result(3)
+    sb.start_recording.assert_called_once()
+    sb.send_keys.assert_not_called()

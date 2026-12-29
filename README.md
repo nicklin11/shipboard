@@ -564,12 +564,21 @@ before starting the next request. Automatic paste targets the window focused
   includes the active job and waiting jobs. A recording being finalized
   still occupies the capture slot. Playback hotkeys ignore presses buffered
   during playback transcription. Microphone capture can continue.
-- Real-time dictation needs exclusive clipboard access through its final
-  paste. If a previous job is still delivering, wait for it to finish and
-  start dictation again. Other recordings and manual paste are refused
-  while a real-time draft is active.
+- Once the recorder stops, the next capture can start while earlier jobs
+  are delivering. A trigger that fires during recorder teardown is refused.
+  Press again after the stopping notice. No delayed recording starts on release.
+- Real-time drafts wait for all earlier jobs to finish. Only the newest
+  pending hypothesis is retained. If recording ends first, only the final
+  result is delivered in queue order. Manual paste is unavailable while
+  any real-time session is active or queued. Use matching daemon and CLI
+  versions so both respect the draft lock.
+- To check overlap, use an isolated scratch editor with `both_send_enter`
+  off. Record three distinct short holds in quick succession, then repeat
+  with Enter on. Check order, one submission per successful hold with Enter
+  on, and no stray draft fragments. On Niri switch windows during the wait
+  and verify that the next result is copied without injection.
 - Key and wake paste and `shipboard --send` explicitly paste the **current
-  clipboard**. They can run during recognition, even if the clipboard still
+  clipboard**. They can run during ordinary recognition, even if it still
   contains an earlier result. They wait for an ongoing clipboard transaction.
   Clipboard-writing live sessions, one-shot recording, `process` and `retry`
   require exclusive access and cannot overlap daemon dictation. Output-only
