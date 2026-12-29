@@ -101,6 +101,7 @@ class HotkeyTests(unittest.TestCase):
             self.d._on_key_press(SHIFT)
             self.d._on_key_release(SHIFT)
             self.assertFalse(self.d.recording)
+            self.d.wait_for_stt()
             copy.assert_called_once()
             self.assertEqual(copy.call_args.kwargs, {"language": "ru"})
             self.mic.assert_not_called()

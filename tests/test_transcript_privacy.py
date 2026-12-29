@@ -65,13 +65,20 @@ with tempfile.TemporaryDirectory() as directory:
         session = daemon._session
         clock.monotonic.return_value += sb.MAX_HOLD + 1
         daemon._finish_record(reason="max_hold")
-        assert not session.lock.closed and not session.directory.exists()
-        assert not daemon._start_record("x", "hold")
-        daemon._drain_injections()
+        # capture is released after finalization; next recording may start while STT/delivery runs
+        assert daemon._start_record("x", "hold")
+        session2 = daemon._session
+        daemon._finish_record(reason="release")
+        daemon.wait_for_stt()
         sb.send_keys.assert_called_once_with(enter=sb.BOTH_SEND_ENTER)
         assert session.lock.closed
-        assert all(f"session={session.id} trigger=wake" in line for line in logs)
-        assert "reason=max_hold" in logs[1] and "delivery=sent" in logs[-1]
+        assert not session.directory.exists()
+        assert session2.lock.closed
+        assert not session2.directory.exists()
+        session_logs = [l for l in logs if f"session={session.id}" in l]
+        assert all("trigger=wake" in line for line in session_logs)
+        assert any("reason=max_hold" in l for l in session_logs)
+        assert any("delivery=sent" in l for l in session_logs)
         assert "hunter2" not in str(logs)
 
         for mode in ("hold", "toggle", "tap"):
@@ -91,6 +98,7 @@ with tempfile.TemporaryDirectory() as directory:
 
             with ThreadPoolExecutor(max_workers=3) as pool:
                 list(pool.map(finish, ["silence", "release", "max_hold"]))
+            daemon.wait_for_stt()
             assert sum("complete" in line for line in logs) == 1
             sb.stop_recording.assert_called_once()
             sb._transcribe_copy.assert_called_once()
@@ -101,6 +109,7 @@ with tempfile.TemporaryDirectory() as directory:
         sb._transcribe_copy.side_effect = RuntimeError("private backend exception")
         with patch.object(sb, "save_failed", return_value=Path("private")) as save:
             daemon._finish_record()
+            daemon.wait_for_stt()
             save.assert_called_once()
         assert "processing=stt_error" in logs[-1] and "private" not in str(logs)
         sb._transcribe_copy.side_effect = sb.ClipboardError("private clipboard")
@@ -108,6 +117,7 @@ with tempfile.TemporaryDirectory() as directory:
         clock.monotonic.return_value += 2
         with patch.object(sb, "save_failed", return_value=None):
             daemon._finish_record()
+            daemon.wait_for_stt()
         assert "processing=ok delivery=copy_error" in logs[-1]
         sb._transcribe_copy.side_effect = None
         sb.send_keys.side_effect = RuntimeError("private injection")
@@ -115,11 +125,12 @@ with tempfile.TemporaryDirectory() as directory:
         session = daemon._session
         clock.monotonic.return_value += 2
         daemon._finish_record(reason="silence")
-        daemon._drain_injections()
+        daemon.wait_for_stt()
         assert session.lock.closed and "delivery=send_error" in logs[-1]
         assert "private" not in str(logs)
         assert daemon._start_record(wake=True)
         session = daemon._session
         daemon.shutdown()
+        daemon.wait_for_stt()
         assert "processing=cancelled" in logs[-1]
         assert session.lock.closed and not session.directory.exists()

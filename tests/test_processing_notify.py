@@ -23,6 +23,8 @@ sbd._notify = lambda title, msg: notifs.append(msg)
 sbd.stop_recording = lambda proc: stops.__setitem__("n", stops["n"] + 1)
 sbd._write_state = lambda **kw: None
 sbd._log = lambda msg: None
+sbd.copy_to_clipboard = lambda text: None
+sbd.send_keys = lambda enter=False: None
 
 
 def _fake_transcribe(wav):
@@ -56,6 +58,7 @@ fails = []
 #    (_key_label title-cases the evdev name: rightalt -> Rightalt)
 d = make_daemon(backdate=2.5)
 d._finish_record()
+d.wait_for_stt()
 msgs = processing_msgs()
 if not msgs or not msgs[0].startswith("Processing speech... (toggle Rightalt, "):
     fails.append(f"provenance: {msgs!r}")
@@ -69,6 +72,7 @@ notifs.clear()
 sbd.MAX_HOLD = 2.0
 d = make_daemon(backdate=3.0)
 d._finish_record()
+d.wait_for_stt()
 msgs = processing_msgs()
 if not msgs or "hit max_hold 2s" not in msgs[0]:
     fails.append(f"max_hold provenance: {msgs!r}")
@@ -82,6 +86,7 @@ transcribes["n"] = 0
 d = make_daemon(backdate=2.5)
 d._finish_record()
 d._finish_record()  # concurrent loser: claim already taken
+d.wait_for_stt()
 if stops["n"] != 1 or transcribes["n"] != 1:
     fails.append(f"single-claim: stops={stops['n']} transcribes={transcribes['n']}")
 if len(processing_msgs()) != 1:

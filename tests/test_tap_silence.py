@@ -68,7 +68,7 @@ def make_daemon(mode, gen=0):
 def run_watcher(chunks, mode="tap", gen=None):
     d = make_daemon(mode)
     t0 = time.monotonic()
-    sbd.subprocess.Popen = lambda cmd, **kw: FakePopen(chunks)
+    sbd._ns.open_stream = lambda cmd, **kw: FakePopen(chunks)
     if gen is None:
         d._tap_silence_watch()
     else:

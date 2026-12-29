@@ -12,6 +12,7 @@ live_language = "auto"      # playback hotkeys: auto / ru / en / ...
 
 # Recording
 max_hold = 60          # seconds; force-finish a stuck recording
+stt_queue_max = 4      # async STT FIFO capacity (active + queued); full queue rejects new capture
 min_recording = 0.5    # seconds; shorter recordings are discarded
 key_debounce = 0.05   # seconds; a bound key pressed again this soon is ignored (0 = off)
 stop_guard = 0.6      # seconds; tap/toggle recordings can't be key-stopped before this (0 = off)

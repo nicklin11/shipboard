@@ -476,3 +476,32 @@ against how long you actually pause.
 ## License
 
 MIT
+
+
+## Async STT queue (issue #22)
+
+Capture and STT processing are decoupled. Finalizing a recording (stop recorder,
+validate WAV, transfer ownership) makes capture idle immediately; transcription
+and delivery run in a background worker.
+
+- **Queue**: bounded FIFO, one STT worker by default (no concurrent model loads).
+- **Capacity**: `stt_queue_max` (default `4`) counts **active + queued** jobs.
+  Admission is nonblocking and reserved before capture starts, so a full queue
+  cannot silently discard a finished recording. When full, new capture is
+  refused with an explicit notification.
+- **Ordering**: transcription and delivery are FIFO. Clipboard copy/paste/Enter
+  are serialized through a main-loop delivery acknowledgement; the next job is
+  not delivered before the previous delivery completes.
+- **Cancellation/shutdown**: queued jobs are cancelled; an active in-flight HTTP
+  STT request is not interrupted (bounded by STT timeout), but late delivery is
+  prevented after cancellation/closing wins. Temp files/locks are released by
+  the owning stage.
+- **Status**: `shipboard status` shows capture state, active processing and queue
+  depth independently. Old job completions do not overwrite active capture state.
+
+Manual smoke test (slow local Whisper): enable filters as usual, set
+autosend/send-enter off for the first pass; hold/tap record A, immediately
+record B and C while A is still processing; confirm A/B/C transcripts are
+delivered in order and no recording is dropped. Then repeat with controlled
+autosend enabled and verify paste/Enter happens in FIFO order in the focused
+target window.

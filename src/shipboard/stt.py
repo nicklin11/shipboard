@@ -262,10 +262,8 @@ class ClipboardError(RuntimeError):
     """Recognition succeeded but the clipboard could not be updated."""
 
 
-def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, str]:
-    """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
-    what may be shown/logged: a text prefix only if show_transcript is on.
-    Raises RuntimeError with a user-facing message on any failure."""
+def transcribe_text(wav: Path, *, language: str | None = None) -> str:
+    """Transcribe -> strip credits -> normalize. Raises RuntimeError on failure/empty."""
     try:
         text = transcribe(wav, language=language) if language else transcribe(wav)
     except Exception as exc:
@@ -273,12 +271,22 @@ def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, st
     text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")
+    return text
+
+
+def transcript_preview(text: str) -> str:
+    if SHOW_TRANSCRIPT:
+        return text if len(text) <= 100 else text[:100] + "…"
+    return f"{len(text)} chars"
+
+
+def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, str]:
+    """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
+    what may be shown/logged: a text prefix only if show_transcript is on.
+    Raises RuntimeError with a user-facing message on any failure."""
+    text = transcribe_text(wav, language=language)
     try:
         copy_to_clipboard(text)
     except Exception as exc:
         raise ClipboardError(f"Copy failed: {exc}") from exc
-    if SHOW_TRANSCRIPT:
-        preview = text if len(text) <= 100 else text[:100] + "…"
-    else:
-        preview = f"{len(text)} chars"
-    return text, preview
+    return text, transcript_preview(text)

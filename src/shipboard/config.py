@@ -143,6 +143,10 @@ IDLE_MARKER = Path(_cfg("idle_marker", "WHISPER_IDLE_MARKER",
                         "/tmp/whisper-local-last-use"))
 MAX_HOLD = _cfg("max_hold", "SHIPBOARD_MAX_HOLD", 60.0, float)
 MIN_RECORDING = _cfg("min_recording", "SHIPBOARD_MIN_RECORDING", 0.5, float)
+# Bounded async STT FIFO. Capacity counts active + queued jobs; admission is
+# nonblocking and reserved before capture starts (a full queue never discards
+# a finished recording). 1 worker by default preserves FIFO and model safety.
+STT_QUEUE_MAX = max(1, _cfg("stt_queue_max", "SHIPBOARD_STT_QUEUE_MAX", 4, int))
 # Accidental / too-fast press guards (0 disables each):
 #  key_debounce: a press of a bound key arriving this soon after that key's
 #    previous press/release is ignored (switch bounce, jittery double events).
