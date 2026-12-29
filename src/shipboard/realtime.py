@@ -4,6 +4,7 @@ import os
 import subprocess
 import threading
 
+from . import ime
 from .actions import copy_to_clipboard, normalize_text
 from .config import DRY_RUN
 from .editable import Editor
@@ -33,7 +34,10 @@ class Output:
         self.deferred = deferred
         self.target = None if DRY_RUN else focus()
         self.editor = None
-        if self.target and self.target[1]:
+        self.ime = None
+        if self.target and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
+            self.ime = ime.connect()
+        if not self.ime and self.target and self.target[1]:
             try:
                 self.editor = Editor(self.target[1])
             except OSError:
@@ -100,6 +104,9 @@ class Output:
         self.seal()
         if self.worker:
             self.worker.join()
+        if self.ime:
+            self.ime.close()
+            self.ime = None
         if self.editor:
             self.editor.close()
             self.editor = None
@@ -108,12 +115,18 @@ class Output:
         if DRY_RUN or self.blocked or self.cancel.is_set():
             return False
         try:
-            if not self.editor or focus() != self.target:
+            if not (self.editor or self.ime) or focus() != self.target:
                 self._mark("unverified")
                 self.blocked = True
                 return False
             if self.cancel.is_set() or (self.closed and not final):
                 return False
+            if self.ime:
+                self._mark("commit" if final else "preedit")
+                self.ime.update(text, final)
+                self.written = text
+                self._mark("rendered")
+                return not enter  # No field-scoped Activate in input-method-v2.
             self._mark("replace_range")
             self.editor.replace(self.written, text)
             self.written = text

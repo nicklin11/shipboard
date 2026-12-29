@@ -98,7 +98,7 @@ the complete result and reconciles the field once. With `both_send_enter`
 enabled it requests the field's own Activate action once, even if the draft
 already matches. No global keys are sent for this mode.
 
-Inline editing requires Niri and a focused plain text field exposing AT-SPI
+By default, inline editing requires Niri and a focused plain text field exposing AT-SPI
 Text and EditableText through the window's process. The helper uses
 `/usr/bin/python3` with PyGObject and Atspi 2.0. It reads up to 65,536
 characters of surrounding text in memory to check the caret, selection and
@@ -118,6 +118,29 @@ Stopping at capacity still lets the decoder process every queued chunk.
 If another chunk arrives while full, Shipboard skips final delivery and
 tries to save the recording for `shipboard retry`. Check any draft already
 inserted before pasting the recovered transcript.
+
+### Experimental Wayland preedit on Niri
+
+With TinyASR set up, run `SHIPBOARD_REALTIME_IME=1 shipboard restart`
+for a detached daemon. For a service, set the variable in its environment.
+Restart without the variable to revert. **Use only without another input
+method**. A competing connection disrupted the active IME in nested Niri
+26.04. Start with a scratch document and Enter disabled.
+
+For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI.
+The application must enable text-input-v3. In a fresh VSCodium process,
+`--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`
+worked in an isolated session. **Editors can autosave interim drafts**.
+GTK 3 and Qt 6 entries received revisions. Kitty and Alacritty received
+protocol events. Brave Origin did not activate in the test session.
+
+The IME sends one final commit and never presses Enter. Existing AT-SPI
+Enter settings still apply on fallback. Once bound to a field, Shipboard
+stops inline updates on reported focus loss, password/PIN or sensitive
+hints, or protocol failure. Clients must report these changes correctly.
+The final transcript still goes to the clipboard. Drafts show up to the
+last 4,000 UTF-8 bytes. Longer finals stay on the clipboard. Check the
+field before pasting because Wayland does not confirm application edits.
 
 ## Live playback transcription
 

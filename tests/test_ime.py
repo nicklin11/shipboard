@@ -1,0 +1,63 @@
+"""Synthetic IME transactions, no compositor or personal clipboard."""
+import os
+import sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shipboard import ime, realtime
+
+
+def context():
+    client = ime.Preedit(Mock())
+    client.event(0, b"")
+    client.event(5, b"")
+    client.sync = Mock()
+    client.send = Mock()
+    return client
+
+
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)) as focus,
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "Editor") as editor,
+      patch.object(realtime, "copy_to_clipboard") as copy):
+    for case in ("sent", "enter", "cancel", "long", "lost", "focus", "password",
+                 "pin", "hidden", "sensitive", "unavailable"):
+        client = connect.return_value = context()
+        out = realtime.Output()
+        if case in ("password", "pin", "hidden", "sensitive"):
+            client.event(4, ime.words({"hidden": 64, "sensitive": 128}.get(case, 0),
+                                      {"password": 8, "pin": 9}.get(case, 0)))
+        out.preview("привет")
+        out.preview("")
+        out.preview("🙂" * 1001)
+        if client.sensitive:
+            client.send.assert_not_called()
+        else:
+            assert client.send.call_args_list[-2].args == (
+                6, 1, ime.string("🙂".encode() * 1000) + ime.words(4000, 4000))
+        if case == "cancel":
+            out.cancel.set()
+        if case == "focus":
+            focus.return_value = (8, 42)
+        if case == "lost":
+            client.event(1, b"")
+            client.event(0, b"")
+        if case == "unavailable":
+            client.event(6, b"")
+        text = "ю" * 2001 if case == "long" else "final"
+        copy.reset_mock()
+        assert out.finish(text, case == "enter") == (case == "sent")
+        assert not out.finish(text, False)
+        assert copy.call_count == int(case != "cancel")
+        commits = [c.args for c in client.send.call_args_list if c.args[1] == 0]
+        assert len(commits) == int(case in ("sent", "enter"))
+        if case in ("cancel", "long"):
+            assert client.send.call_args_list[-2].args == (6, 1, ime.string(b"") + ime.words(0, 0))
+        focus.return_value = (7, 42)
+        client.sock.close.assert_called_once()
+    editor.assert_not_called()
+    connect.return_value = None
+    realtime.Output().close()
+    editor.assert_called_once_with(42)

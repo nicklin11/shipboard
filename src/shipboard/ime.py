@@ -1,0 +1,141 @@
+"""One recording per Wayland input-method-v2 connection, single seat only.
+
+Small synchronous subset of the Wayland wire protocol. No keyboard grab,
+popup, surrounding-text storage or deletion requests.
+"""
+import os
+import select
+import socket
+import struct
+import time
+
+
+def words(*values):
+    return struct.pack(f"={len(values)}I", *values)
+
+
+def string(data):
+    return words(len(data) + 1) + data + bytes(4 - len(data) % 4)
+
+
+class Preedit:
+    def __init__(self, sock):
+        self.sock = sock
+        self.globals = {}
+        self.serial = 0
+        self.active = self.lost = self.visible = False
+        self.sensitive = False
+
+    def send(self, obj, opcode, args=b""):
+        self.sock.sendall(words(obj, ((8 + len(args)) << 16) | opcode) + args)
+
+    def read(self, size, deadline):
+        buf = bytearray()
+        while len(buf) < size:
+            self.sock.settimeout(max(0, deadline - time.monotonic()))
+            part = self.sock.recv(size - len(buf))
+            if not part:
+                raise OSError("Wayland disconnected")
+            buf.extend(part)
+        return buf
+
+    def sync(self):
+        # IDs: display 1, registry 2, reusable sync callback 3, seat 4,
+        # manager 5, input method 6. Wait for delete_id before reusing 3.
+        deadline = time.monotonic() + 0.25
+        self.send(1, 0, words(3))
+        while True:
+            obj, header = struct.unpack("=II", self.read(8, deadline))
+            op = header & 65535
+            size = header >> 16
+            if size < 8 or size % 4:
+                raise OSError("Invalid Wayland event")
+            data = self.read(size - 8, deadline)
+            if obj == 1:
+                if op == 0:
+                    raise OSError("Wayland protocol error")
+                if op == 1 and data == words(3):
+                    return
+            elif obj == 2:
+                name, = struct.unpack_from("=I", data)
+                if op == 0:
+                    self.globals[name] = bytes(data[8:]).split(b"\0", 1)[0]
+                elif self.globals.pop(name, None) in (b"wl_seat", b"zwp_input_method_manager_v2"):
+                    self.lost = True
+            elif obj == 6:
+                self.event(op, data)
+
+    def event(self, op, data):
+        if op == 0:  # activate
+            self.lost |= self.active
+            self.active = True
+        elif op in (1, 6):  # deactivate / unavailable
+            self.lost = True
+        elif op == 4:
+            hints, purpose = struct.unpack("=II", data)
+            self.sensitive |= bool(hints & 0xc0 or purpose in (8, 9))
+        elif op == 5:
+            self.serial += 1
+
+    def bind(self):
+        self.send(1, 1, words(2))
+        self.sync()
+        for obj, interface in enumerate((b"wl_seat", b"zwp_input_method_manager_v2"), 4):
+            names = [name for name, value in self.globals.items() if value == interface]
+            if len(names) != 1:
+                return False
+            self.send(2, 0, words(names[0]) + string(interface) + words(1, obj))
+        self.send(5, 0, words(4, 6))
+        self.sync()
+        # Niri sends text-input enter only after binding the IME.
+        deadline = time.monotonic() + 0.15
+        while not self.lost and not (self.active and self.serial):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.sock], [], [], remaining)[0]:
+                break
+            self.sync()
+        return self.active and self.serial and not self.lost
+
+    def update(self, text, final=False):
+        self.sync()
+        if self.lost or self.sensitive:
+            raise OSError("Input context changed")
+        data = text.encode()
+        if len(data) > 4000:
+            if final:
+                raise OSError("Final exceeds Wayland message limit")
+            data = data[-4000:].decode(errors="ignore").encode()
+        draft = b"" if final else data
+        self.send(6, 1, string(draft) + words(len(draft), len(draft)))
+        if final:
+            self.send(6, 0, string(data))
+        self.visible = bool(draft)
+        self.send(6, 3, words(self.serial))
+        self.sync()
+        if self.lost or self.sensitive:
+            raise OSError("Input context lost")
+
+    def close(self):
+        try:
+            if self.visible and not self.lost:
+                self.update("")
+        except (OSError, struct.error):
+            pass
+        finally:
+            self.sock.close()
+
+
+def connect():
+    display = os.getenv("WAYLAND_DISPLAY")
+    if not display:
+        return None
+    ime = Preedit(socket.socket(socket.AF_UNIX))
+    try:
+        ime.sock.settimeout(0.25)
+        ime.sock.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], display))
+        if ime.bind():
+            return ime
+    except (OSError, KeyError, struct.error):
+        pass
+    ime.close()
+    return None
