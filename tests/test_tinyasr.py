@@ -71,6 +71,14 @@ for overflow in (True, False):
         raise AssertionError("invalid session produced a final")
 assert len(drafts) == 2
 
+# The final marker must not count as another audio frame at capacity.
+worker = tinyasr.Recognition(engine, drafts.append)
+for i in range(64):
+    worker.feed(b"xx")
+worker.start()
+assert worker.finish() == "final text"
+assert received[2:] == [b"xx"] * 64
+
 d = daemon._Daemon()
 proc = Mock(error=None)
 proc.poll.return_value = 0

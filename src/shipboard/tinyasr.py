@@ -156,7 +156,14 @@ class Recognition(threading.Thread):
             pass
 
     def finish(self):
-        self.feed(None)
+        # Capture has stopped. A full queue still contains valid audio, so
+        # wait for space for the end marker instead of reporting a lost frame.
+        if not self.cancelled.is_set():
+            try:
+                self.frames.put(None, timeout=2)
+            except queue.Full:
+                self.cancel()
+                raise RuntimeError("TinyASR drain timed out") from None
         self.join(timeout=10)
         if self.is_alive():
             self.cancel()
