@@ -111,9 +111,30 @@ for name in ("docker-compose.yml", "scripts/start_whisper_server.sh",
              "systemd/whisper-idle-stop.timer", "systemd/shipboard.service"):
     check(f"asset present: {name}", (assets / name).is_file())
 
-strays = [str(p.relative_to(assets)) for p in assets.rglob("*")
-          if p.is_file() and "Coding/shipboard" in p.read_text()]
+def _has_stray_path(p: Path) -> bool:
+    # Read bytes: compileall may leave __pycache__/*.pyc in assets, and the
+    # forbidden path must still be detected in any actual (even binary) asset.
+    return b"Coding/shipboard" in p.read_bytes()
+
+
+def _stray_assets(root: Path) -> list[str]:
+    return [str(p.relative_to(root)) for p in root.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and _has_stray_path(p)]
+
+
+strays = _stray_assets(assets)
 check("no asset mentions ~/Coding/shipboard", not strays, ", ".join(strays))
+
+# Regression (#64): bytecode caches must not break the scan, but a forbidden
+# path in binary content must still be detected.
+_reg = Path(tempfile.mkdtemp())
+(_reg / "__pycache__").mkdir()
+(_reg / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"\x00\xff\x80binary")
+(_reg / "ok.txt").write_text("clean asset")
+check("stray scan ignores __pycache__ bytecode (#64)", not _stray_assets(_reg))
+(_reg / "bad.bin").write_bytes(b"\x00Coding/shipboard\xff")
+check("stray scan detects forbidden bytes (#64)",
+      _stray_assets(_reg) == ["bad.bin"])
 
 compose_text = (assets / "docker-compose.yml").read_text()
 mounts = [line.split(":", 1)[0].lstrip("- ").strip()
