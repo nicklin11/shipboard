@@ -35,7 +35,7 @@ with (patch.object(realtime, "focus", return_value=(7, 42)) as focus,
         editor = factory.return_value
         editor.replace.side_effect = Range(field).replace
         out = realtime.Output()
-        for draft in ["wrong", "right", "wrong", "Привет!", "а́", "🙃", "", "a   b",
+        for draft in ["wrong", "right", "wrong", "Привет!", "а́", "🙃", "👩‍💻", "", "a   b",
                       *["исправлено " + "слово " * n for n in range(20)]]:
             out.preview(draft)
             assert field.text == "L" + realtime.clean(draft) + "|R"
@@ -103,3 +103,15 @@ with patch.object(realtime, "focus", return_value=None):
     release.set()
     out.close()
     assert not out.worker.is_alive()
+
+assert realtime.clean("👩‍💻") == "👩‍💻"
+with (patch.object(realtime, "focus", return_value=None),
+      patch.object(realtime, "Editor") as factory,
+      patch.object(realtime, "copy_to_clipboard") as copy):
+    for dry in (False, True):
+        with patch.object(realtime, "DRY_RUN", dry):
+            out = realtime.Output()
+            out.preview("early")
+            assert not out.finish("final", True)
+    factory.assert_not_called()
+    copy.assert_called_once_with("final")

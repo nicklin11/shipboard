@@ -25,7 +25,7 @@ def focus():
 
 def clean(text):
     return normalize_text(" ".join("".join(
-        c if c.isprintable() else " " for c in _strip_credits(text)).split()))
+        c if c.isprintable() or c == "\u200d" else " " for c in _strip_credits(text)).split()))
 
 
 class Output:
@@ -55,7 +55,7 @@ class Output:
             self.timing.mark(stage, self.seq)
 
     def submit(self, draft, seq=0):
-        # A slow clipboard must never block the native decoder or its PCM queue.
+        # A slow editor must never block the native decoder or its PCM queue.
         with self.condition:
             if self.closed:
                 if self.timing:
@@ -104,7 +104,7 @@ class Output:
             self.editor.close()
             self.editor = None
 
-    def render(self, text, enter=False):
+    def render(self, text, enter=False, *, final=False):
         if DRY_RUN or self.blocked or self.cancel.is_set():
             return False
         try:
@@ -112,12 +112,14 @@ class Output:
                 self._mark("unverified")
                 self.blocked = True
                 return False
+            if self.cancel.is_set() or (self.closed and not final):
+                return False
             self._mark("replace_range")
             self.editor.replace(self.written, text)
             self.written = text
             self._mark("rendered")
             if enter:
-                if self.cancel.is_set() or focus() != self.target:
+                if focus() != self.target or self.cancel.is_set():
                     return False
                 self.editor.enter(text)
             return True
@@ -149,6 +151,6 @@ class Output:
                 self._mark("final_copy")
                 copy_to_clipboard(text)
                 self._mark("final_copied")
-            return self.render(text, enter)
+            return self.render(text, enter, final=True)
         finally:
             self.close()
