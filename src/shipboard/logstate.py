@@ -16,7 +16,7 @@ from .config import (DAEMON_LOCK_PATH, DEFAULT_CONFIG_PATH, KEY_BINDINGS,
                      MAX_HOLD, MIN_RECORDING, NORMALIZE, PASTE_COMBO,
                      RECORD_TARGET, SEND_ENTER, WAKEWORD_ENABLED,
                      WAKEWORD_KEYWORDS, WHISPER_URL,
-                     _HOLD_THRESHOLD_DEFAULT)
+                     _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_label
 
 STATE_PATH = Path(
@@ -142,6 +142,9 @@ def _status_main(verbose=False) -> int:
             thr = b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT)
             parts = []
             if b.get("toggle"): parts.append(f"toggle={b['toggle']}")
+            if b.get("double_tap"):
+                win = b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+                parts.append(f"double_tap={b['double_tap']}@{float(win):g}s")
             if b.get("hold"): parts.append(f"hold={b['hold']}@{thr:g}s")
             if b.get("tap"): parts.append(f"tap={b['tap']}")
             print(f"{hdr:<11} {k:<14} {' | '.join(parts) if parts else '(off)'}")

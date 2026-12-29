@@ -153,9 +153,10 @@ values.update({
 })
 values["_key_binds"] = [
     {"key": "rightalt", "tap": "record", "hold": "record_send",
-     "toggle": "", "hold_threshold": 0.25},
+     "toggle": "", "double_tap": "record", "double_tap_window": 0.15,
+     "hold_threshold": 0.25},
     {"key": "f13", "tap": "", "hold": "", "toggle": "paste",
-     "hold_threshold": 0.4},
+     "double_tap": "", "double_tap_window": 0.2, "hold_threshold": 0.4},
 ]
 config._save_config_file(values)
 raw = _TMP_CONFIG.read_text()
@@ -176,7 +177,8 @@ check(all(re.findall(r"^\[\[([^\]]+)\]\]", c, re.M) == ["key_bind"]
       "only [[key_bind]] table headers expected")
 
 # no bare keys swallowed into the array tables
-_allowed_bind_keys = {"key", "tap", "hold", "toggle", "hold_threshold"}
+_allowed_bind_keys = {"key", "tap", "hold", "toggle", "double_tap",
+                      "double_tap_window", "hold_threshold"}
 binds = parsed.get("key_bind", [])
 check(len(binds) == 2, f"expected 2 binds, got {len(binds)}")
 for b in binds:
@@ -202,15 +204,18 @@ check(parsed["prompt"] == "тест: Docker, config", "unicode prompt roundtrip"
 check(parsed["whisper_url"] == "http://127.0.0.1:10301/inference",
       "default str preserved")
 
-# the sample bind: rightalt tap=record, hold=record_send
+# the sample bind: rightalt tap=record, hold=record_send, double_tap=record
 # (save omits hold_threshold when it equals the 0.25 default — parser refills it)
 b0 = dict(binds[0])
 b0.setdefault("hold_threshold", config._HOLD_THRESHOLD_DEFAULT)
 check(b0 == {"key": "rightalt", "tap": "record", "hold": "record_send",
+             "double_tap": "record", "double_tap_window": 0.15,
              "hold_threshold": 0.25},
       f"rightalt bind roundtrip: {binds[0]}")
 check(binds[1]["key"] == "f13" and binds[1]["toggle"] == "paste"
-      and binds[1]["hold_threshold"] == 0.4,
+      and binds[1]["hold_threshold"] == 0.4
+      and "double_tap" not in binds[1]
+      and "double_tap_window" not in binds[1],
       f"f13 bind roundtrip: {binds[1]}")
 # and it parses back through the strict daemon-side parser
 check(len(config._parse_key_bindings(parsed)) == 2,
@@ -250,18 +255,25 @@ check(parsed["min_recording"] == 0.4
       f"CLI field edit not saved: {parsed.get('min_recording')}")
 
 # 4b. bind add -> edit -> remove (capture stubbed to None -> typed key name)
-out, parsed = _drive(["1", "n", "f13", "1", "", "4", "0.3",
-                      "e", "1", "", "3", "", "", "",
+out, parsed = _drive(["1", "n", "f13", "1", "", "4", "", "0.3", "",
+                      "e", "1", "", "3", "", "", "", "", "",
                       "d", "1", "q", "s", "q"])
 check("added f13" in out, "bind add path did not run")
 check("updated f13" in out, "bind edit path did not run")
 check("removed f13" in out, "bind remove path did not run")
 check("choose 1-7" in out, "action picker not rendered")
-_, live_config = _drive(["1", "n", "rightshift", "", "6", "5", "0.25", "q", "s", "q"])
+_, live_config = _drive(["1", "n", "rightshift", "", "6", "5", "", "0.25", "",
+                         "q", "s", "q"])
 check(live_config["key_bind"] == [{"key": "rightshift", "hold": "live_paste", "toggle": "live"}],
       "live playback binding must survive setup")
 check("hold threshold" in out, "threshold prompt not rendered")
 check("key_bind" not in parsed, "removed bind must not be saved")
+
+_, dt_config = _drive(["1", "n", "f13", "", "", "4", "1", "", "0.15",
+                       "q", "s", "q"])
+check(dt_config["key_bind"] == [
+    {"key": "f13", "double_tap": "record", "double_tap_window": 0.15}],
+      f"double-tap binding must survive setup: {dt_config.get('key_bind')}")
 
 # 4c. invalid inputs: unknown command, bad field number, bad field value
 out, _parsed = _drive(["9", "2", "99", "", "3", "5", "abc", "", "q"])
@@ -276,6 +288,12 @@ b = {"key": "rightalt", "tap": "record", "hold": "record_send",
 check(st._bind_summary(b) == "hold=record_send@0.25s · tap=record",
       f"bind summary: {st._bind_summary(b)}")
 check(st._bind_summary({"key": "x"}) == "(off)", "empty bind summary")
+bdt = {"key": "rightalt", "tap": "paste", "hold": "record",
+       "double_tap": "record", "double_tap_window": 0.15,
+       "hold_threshold": 0.25}
+check(st._bind_summary(bdt) ==
+      "double_tap=record@0.15s · hold=record@0.25s · tap=paste",
+      f"double-tap bind summary: {st._bind_summary(bdt)}")
 check("no keys yet" in st._binds_line({}), "empty binds line")
 check(len(st._section_fields("Wake words")) == 10, "wake words section size")
 
