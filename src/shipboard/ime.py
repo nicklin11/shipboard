@@ -96,7 +96,7 @@ class Preedit:
             self.sync()
         return self.active and self.serial and not self.lost
 
-    def update(self, text, final=False):
+    def update(self, text, final=False, *, cancelled=None):
         self.sync()
         if self.lost or self.sensitive:
             raise OSError("Input context changed")
@@ -106,6 +106,8 @@ class Preedit:
                 raise OSError("Final exceeds Wayland message limit")
             data = data[-4000:].decode(errors="ignore").encode()
         draft = b"" if final else data
+        if cancelled and cancelled():
+            return False
         self.send(6, 1, string(draft) + words(len(draft), len(draft)))
         if final:
             self.send(6, 0, string(data))
@@ -114,6 +116,7 @@ class Preedit:
         self.sync()
         if self.lost or self.sensitive:
             raise OSError("Input context lost")
+        return True
 
     def close(self):
         try:

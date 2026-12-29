@@ -61,3 +61,22 @@ with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
     connect.return_value = None
     realtime.Output().close()
     editor.assert_called_once_with(42)
+
+# Release or cancellation can arrive during the compositor round trip.
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)),
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "copy_to_clipboard")):
+    for case in ("release", "cancel_preview", "cancel_final"):
+        client = connect.return_value = context()
+        out = realtime.Output()
+        # Invoke the transition inside sync, before the first wire request.
+        client.sync.side_effect = out.seal if case == "release" else out.cancel.set
+        if case != "cancel_final":
+            out.preview("late")
+            client.sync.side_effect = None
+        assert out.finish("final", False) == (case == "release")
+        drafts = [c.args[2] for c in client.send.call_args_list if c.args[1] == 1]
+        assert drafts == ([ime.string(b"") + ime.words(0, 0)] if case == "release" else [])
+        assert sum(c.args[1] == 0 for c in client.send.call_args_list) == (case == "release")
+        client.sock.close.assert_called_once()

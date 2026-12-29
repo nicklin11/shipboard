@@ -123,7 +123,9 @@ class Output:
                 return False
             if self.ime:
                 self._mark("commit" if final else "preedit")
-                self.ime.update(text, final)
+                if not self.ime.update(text, final, cancelled=lambda: (
+                        self.cancel.is_set() or (self.closed and not final))):
+                    return False
                 self.written = text
                 self._mark("rendered")
                 return not enter  # No field-scoped Activate in input-method-v2.
