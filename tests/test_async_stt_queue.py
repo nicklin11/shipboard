@@ -366,3 +366,31 @@ def test_realtime_excludes_pending_delivery_and_manual_paste(daemon, monkeypatch
     output.finish.assert_called_once_with("final", False)
     worker.end_input.assert_called_once()
     stt.copy_to_clipboard.assert_called_once_with("A")
+
+
+def test_realtime_admission_trace_during_delivery(daemon, monkeypatch):
+    lines = []
+    monkeypatch.setattr(sb.latency, "enabled", lambda sid: sb.latency.Trace(sid, sink=lines.append))
+    daemon._engine = Mock()
+    output = Mock()
+    started, release = block(output.finish)
+    monkeypatch.setattr(sb, "Output", Mock(return_value=output))
+    monkeypatch.setattr(sb, "Recognition", Mock())
+
+    def record(wav, recognition):
+        wav.write_bytes(b"sample")
+        proc = Mock(error=None)
+        proc.poll.return_value = 0
+        return proc
+
+    monkeypatch.setattr(sb, "start_recording", record)
+    try:
+        a = capture(daemon, realtime=True)
+        assert started.wait(3)
+        assert not daemon._start_record(realtime=True)
+        assert lines[-1].endswith("stage=reject_lock") and a.id not in lines[-1]
+    finally:
+        release.set()
+    complete(daemon)
+    assert [line.split("stage=")[1] for line in lines if a.id in line] == [
+        "admitted", "release", "queued", "processing", "complete"]

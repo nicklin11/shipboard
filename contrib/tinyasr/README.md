@@ -78,3 +78,38 @@ archiving. Each recording gets a new native session on a resident model.
 After the source stops, drain the filter and queued samples, finish once and
 deliver through the existing clipboard path. Overflow invalidates the result
 and keeps the recording for manual retry. No automatic second engine pass.
+
+### Microphone latency (#70)
+
+For a foreground daemon, set `SHIPBOARD_TRACE_LATENCY=1` and
+`SHIPBOARD_SHOW_TRANSCRIPT=0`. Keep only stdout lines containing
+` latency session=`. Other daemon logs and terminal output are separate
+and may be sensitive. Tracing defaults off. Each attempt emits at most
+24,000 detail lines plus release and completion. Logging itself can add delay.
+
+Match by session and frame. Times are monotonic microseconds from session
+start (add start_us to compare attempts). Capture is the PCM feed after WAV
+write, every 2560 bytes at 16 kHz mono s16, normally 80 ms. Compare capture
+to dequeue, push to pushed, submitted to preview, copy to copied and paste
+to injected. The latter measures the call only. Frame zero covers session
+events and final output. Compare queued to processing for FIFO wait and
+drain to final for outstanding previews. Release marks the owner stopping
+capture, not a physical key timestamp.
+
+Replay synthetic speech twice per trial around three seconds of silence.
+Use a scratch environment with ffmpeg, PyQt6, numpy, evdev and piper-tts
+(1.9.3). Run the following from the repository with ROOT pointing to the
+TinyASR installation. Piper synthesis can vary between runs.
+
+```sh
+python -m piper.download_voices ru_RU-irina-medium
+echo 'Сегодня утром мы пошли гулять в парк и увидели большое дерево. На ветке сидела маленькая птица.' |
+  python -m piper -m ru_RU-irina-medium.onnx -f fixture.wav
+PYTHONPATH=src python contrib/tinyasr/latency.py "$ROOT" 5 fixture.wav > timing.log
+```
+
+The offscreen Qt editor uses its own clipboard and synchronous paste.
+`pixels` marks a changed viewport image after paste. This excludes real
+hotkeys, microphone, desktop clipboard, compositor and daemon FIFO.
+Compare first partial (possibly empty), emit, paste and pixels to speech,
+pixels to pause/resume, and complete to release. Use the same WAV across trials.

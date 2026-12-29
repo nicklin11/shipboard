@@ -1,0 +1,71 @@
+"""Replay early edits and commit-only events without a model or desktop."""
+import json
+import sys
+from itertools import count
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shipboard import latency, realtime, tinyasr
+
+assert latency.enabled("fixture") is None
+lines = []
+trace = latency.Trace("fixture", clock=count(0, 1000000).__next__, sink=lines.append)
+
+
+def event(kind, text):
+    words = [{"text": w} for w in text.split()]
+    return json.dumps([dict(type=kind, words=words, open=words, tail=[])])
+
+
+first = "secret one two three four five"
+revision = "private one two three four five"
+model = Mock()
+model.push.side_effect = [
+    event("partial", first), event("partial", first),
+    event("partial", revision), event("partial", revision),
+    event("commit", revision), event("replace", first), "[]", event("secret", first)]
+model.finish.return_value = event("replace", revision)
+stream = tinyasr.Stream(model, 1)
+stream.timing = trace
+with (patch.dict(sys.modules, numpy=Mock()),
+      patch.object(realtime, "focus", return_value="secret"),
+      patch.object(realtime, "copy_to_clipboard") as copy,
+      patch.object(realtime, "send_keys") as keys):
+    output = realtime.Output()
+    output.timing = trace
+    for seq in range(1, 9):
+        stream.seq = output.seq = seq
+        draft = stream.update(b"secret", floating=True)
+        if seq <= 4:
+            output.preview(draft)
+        else:
+            assert draft is None
+    assert not output.finish(stream.update(), False)
+    assert keys.call_count == 1
+    copy.assert_called_with(revision)
+
+assert lines[0].endswith("us=1000 frame=1 stage=push")
+assert lines[1].endswith("us=2000 frame=1 stage=pushed")
+assert any("frame=4 stage=prefix_mismatch" in line for line in lines)
+assert any("frame=5 stage=commit" in line for line in lines)
+assert any("frame=6 stage=replace" in line for line in lines)
+assert not any("secret" in line or "private" in line for line in lines)
+trace.remaining = 1
+trace.mark("push")
+trace.mark("pushed")
+assert lines[-1].endswith("stage=push")
+
+# Hold the preview worker to make coalescing deterministic.
+lines.clear()
+trace.remaining = 20
+with patch.object(realtime, "focus", return_value=7):
+    output = realtime.Output()
+    output.timing = trace
+    output.worker = Mock()
+    output.submit("secret", 10)
+    output.submit("private", 11)
+    output.close()
+assert [line.split("stage=")[1] for line in lines] == [
+    "submitted", "coalesced", "submitted", "skip_closing"]
+assert "frame=10" in lines[1] and "frame=11" in lines[-1]
