@@ -24,6 +24,7 @@ DEFAULT_CONFIG_TEXT = """\
 
 # Speech-to-text server (local wake proxy or a remote tailnet host)
 whisper_url = "http://127.0.0.1:10301/inference"
+stt_queue_max = 4
 whisper_health_url = "http://127.0.0.1:10301/health"
 whisper_container = "whisper-local"
 whisper_language = "auto"  # whisper language: auto / ru / en / ...
@@ -361,6 +362,8 @@ _SETUP_SECTIONS = [
          "low | moderate | high | veryhigh (high can muffle speech)", str, "low"),
     )),
     (SECTION_STT, (
+        ("stt_queue_max", "STT queue capacity",
+         "Maximum simultaneous recordings and pending or active STT jobs combined", int, "at least 1"),
         ("whisper_url", "STT server URL",
          "Inference endpoint the daemon posts audio to", str, "http URL"),
         ("whisper_health_url", "Health URL",
@@ -478,6 +481,7 @@ _FIELD_CHOICES = {
 def _field_defaults() -> dict:
     return {
         "whisper_url": "http://127.0.0.1:10301/inference",
+        "stt_queue_max": 4,
         "whisper_health_url": "http://127.0.0.1:10301/health",
         "whisper_container": "whisper-local",
         "whisper_language": "auto",

@@ -1,9 +1,7 @@
-"""The test_*.py files here are standalone scripts that run their checks (and
-patch modules) at import time, so pytest must never import them in-process.
-They are executed one per subprocess by tests/test_suite.py instead."""
+"""Keep import-time scripts isolated while collecting native pytest modules."""
 from pathlib import Path
 
 _HERE = Path(__file__).parent
 collect_ignore = [
-    p.name for p in _HERE.glob("test_*.py") if p.name != "test_suite.py"
+    p.name for p in _HERE.glob("test_*.py") if p.name not in {"test_suite.py", "test_async_stt_queue.py"}
 ]

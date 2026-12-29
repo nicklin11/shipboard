@@ -83,6 +83,7 @@ _expect_section = {
     "min_recording": "Recording & keys",
     "tap_stop_silence": "Recording & keys",
     "whisper_url": "STT / whisper",
+    "stt_queue_max": "STT / whisper",
     "normalize": "STT / whisper",
     "prompt": "STT / whisper",
     "wakeword_enabled": "Wake words",
@@ -145,6 +146,7 @@ values.update({
     "normalize": True,
     "record_rate": 48000,                 # int
     "kws_threads": 4,
+    "stt_queue_max": 7,
     "max_hold": 12.5,                     # float
     "min_recording": 0.75,
     "wakeword_silence_level": 250.0,
@@ -184,6 +186,8 @@ for b in binds:
           f"bare key swallowed into [[key_bind]]: {set(b) - _allowed_bind_keys}")
 
 # conversions survive the roundtrip with the right TOML types
+check(parsed["stt_queue_max"] == 7 and type(parsed["stt_queue_max"]) is int,
+      "int roundtrip: stt_queue_max")
 check(parsed["paste_combo"] == "ctrl+alt+v"
       and isinstance(parsed["paste_combo"], str), "str roundtrip: paste_combo")
 check(parsed["send_enter"] is False and isinstance(parsed["send_enter"], bool),
