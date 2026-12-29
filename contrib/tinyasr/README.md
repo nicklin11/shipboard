@@ -6,7 +6,7 @@ and `tinyasr_language` to `ru`, `en` or `uk` above the first `[[key_bind]]`
 in shipboard.toml. Environment variables override these settings. Clear the
 directory setting and restart to return to Whisper. File processing,
 failed-recording retry and batch playback still use Whisper. Live playback
-continues to use Nemotron. No gesture or Enter setting changes are required.
+defaults to Nemotron and accepts live_engine = "tinyasr". No gesture or Enter setting changes are required.
 
 ## Local build
 

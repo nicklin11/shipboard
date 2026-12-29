@@ -93,3 +93,37 @@ def transcribe(audio, recognizer, language, update):
     stream.input_finished()
     decode()
     update(recognizer.get_result(stream), True)
+
+
+def stream_audio(audio, language, update, engine, recognizer=None):
+    if engine == "nemotron":
+        return transcribe(audio, recognizer or load_recognizer(), language, update)
+    if engine != "tinyasr":
+        raise RuntimeError("live_engine must be tinyasr or nemotron")
+    from ..config import TINYASR_DIR, TINYASR_LANG
+    from ..tinyasr import Model
+
+    if not TINYASR_DIR:
+        raise RuntimeError("Set tinyasr_dir before using TinyASR playback")
+    if language == "auto":
+        language = TINYASR_LANG
+    if language not in ("en", "ru", "uk"):
+        raise RuntimeError("TinyASR supports en, ru and uk")
+    recognizer = Model(Path(TINYASR_DIR).expanduser())
+    try:
+        with recognizer.session(language) as stream:
+            # TinyASR returns cumulative text. Retire committed words so
+            # long playback sessions neither repeat nor accumulate history.
+            while data := audio.read(RATE * 80 // 1000 * 4):
+                draft = stream.update(data, floating=True)
+                if stream.words:
+                    phrase = " ".join(stream.words)
+                    update(phrase, True)
+                    stream.words.clear()
+                    if draft:
+                        draft = draft.removeprefix(phrase).lstrip()
+                if draft:
+                    update(draft, False)
+            update(stream.update(), True)
+    finally:
+        recognizer.close()

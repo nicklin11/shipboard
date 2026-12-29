@@ -7,7 +7,7 @@ import threading
 from contextlib import suppress
 
 from ..actions import _notify
-from ..config import LIVE_LANGUAGE, LOCK_PATH
+from ..config import LIVE_ENGINE, LIVE_LANGUAGE, LOCK_PATH
 from ..locks import open_lock
 from ..logstate import _write_state
 from . import Transcript, _paste, check_paste_combo, model, playback
@@ -63,7 +63,7 @@ class LiveSession(threading.Thread):
                 destination = "clipboard" if self.transcript.copy else "focused window"
                 _write_state(state="live")
                 _notify("shipboard", f"Playback → {destination} ({LIVE_LANGUAGE})")
-                model.transcribe(self.proc.stdout, model.load_recognizer(), LIVE_LANGUAGE, update)
+                model.stream_audio(self.proc.stdout, LIVE_LANGUAGE, update, LIVE_ENGINE)
                 if not self.stopping.is_set():
                     raise RuntimeError("Playback output disconnected")
                 _write_state(state="idle")

@@ -93,6 +93,7 @@ kws_threads = 2                   # sherpa KWS: onnxruntime threads
 # each to avoid random triggers; edit with `shipboard setup`):
 wakeword_record = "copy it, take it, grab it, catch it"  # record -> clipboard only
 wakeword_send = "push it, ship it, send it, drop it"     # record -> clipboard -> paste+Enter
+wakeword_realtime = ""  # e.g. real time (requires TinyASR)
 wakeword_paste = "paste it, insert it, stick it"         # paste clipboard + Enter
 # Raw phrase list override, used only when all three keys above are empty:
 # wakeword_keywords = "alter capture:record, alter send:record_send"
@@ -140,6 +141,7 @@ WHISPER_LANGUAGE = _cfg("whisper_language", "SHIPBOARD_WHISPER_LANGUAGE",
                         "auto")
 TINYASR_DIR = _cfg("tinyasr_dir", "SHIPBOARD_TINYASR_DIR", "")
 TINYASR_LANG = _cfg("tinyasr_language", "SHIPBOARD_TINYASR_LANG", "ru")
+LIVE_ENGINE = _cfg("live_engine", "SHIPBOARD_LIVE_ENGINE", "nemotron")
 LIVE_LANGUAGE = _cfg("live_language", "SHIPBOARD_LIVE_LANGUAGE", "auto")
 IDLE_MARKER = Path(_cfg("idle_marker", "WHISPER_IDLE_MARKER",
                         "/tmp/whisper-local-last-use"))
@@ -157,7 +159,7 @@ STOP_GUARD = _cfg("stop_guard", "SHIPBOARD_STOP_GUARD", 0.6, float)
 # (no legacy key vars — configure via [[key_bind]] only)
 
 # --- key -> behaviour bindings ---
-_ALLOWED_ACTIONS = {"", "record", "record_send", "paste", "live", "live_paste", "playback"}
+_ALLOWED_ACTIONS = {"", "record", "record_send", "realtime_send", "paste", "live", "live_paste", "playback"}
 _HOLD_THRESHOLD_DEFAULT = 0.25
 
 def _normalize_action(v) -> str:
@@ -190,7 +192,7 @@ def _parse_key_bindings(cfg: dict) -> list:
                     return ""
                 if s in _ALLOWED_ACTIONS:
                     return s
-                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste/live/live_paste/playback)")
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/realtime_send/paste/live/live_paste/playback)")
             tap = _strict_action(entry.get("tap", ""))
             hold = _strict_action(entry.get("hold", ""))
             toggle = _strict_action(entry.get("toggle", ""))
@@ -271,6 +273,7 @@ TAP_START_GRACE = 1.0  # seconds after the tap before silence may count
 _WAKE_WORD_ACTIONS = (
     ("wakeword_record", "record"),
     ("wakeword_send", "record_send"),
+    ("wakeword_realtime", "realtime_send"),
     ("wakeword_paste", "paste"),
 )
 
@@ -367,6 +370,8 @@ _SETUP_SECTIONS = [
          "Docker container to wake before recording", str, "container name"),
         ("whisper_language", "Language",
          "Whisper decode language", str, "auto / ru / en / ..."),
+        ("live_engine", "Playback engine",
+         "Streaming system audio recognition", str, "nemotron / tinyasr"),
         ("live_language", "Playback language",
          "Recognition language for playback hotkeys", str, "auto / ru / en / ..."),
         ("tinyasr_dir", "TinyASR directory",
@@ -390,6 +395,8 @@ _SETUP_SECTIONS = [
          "Say these to record to clipboard only", str, "comma-separated phrases"),
         ("wakeword_send", "Phrases: send",
          "Say these to record + paste + Enter", str, "comma-separated phrases"),
+        ("wakeword_realtime", "Phrases: real-time send",
+         "Stream microphone text to the focused window", str, "comma-separated phrases"),
         ("wakeword_paste", "Phrases: paste",
          "Say these to paste the clipboard", str, "comma-separated phrases"),
         ("wakeword_sherpa_threshold", "Trigger threshold",
@@ -473,7 +480,8 @@ _FIELD_CHOICES = {
     "notify_backend": ["auto", "notify-send", "osascript", "powershell"],
     "clipboard_backend": ["auto", "wl-copy", "xclip", "pbcopy", "clip"],
     "record_backend": ["auto", "pw-record", "ffmpeg"],
-    "wakeword_action": ["record", "record_send"],
+    "live_engine": ["nemotron", "tinyasr"],
+    "wakeword_action": ["record", "record_send", "realtime_send"],
 }
 
 
@@ -483,6 +491,7 @@ def _field_defaults() -> dict:
         "whisper_health_url": "http://127.0.0.1:10301/health",
         "whisper_container": "whisper-local",
         "whisper_language": "auto",
+        "live_engine": "nemotron",
         "live_language": "auto",
         "tinyasr_dir": "",
         "tinyasr_language": "ru",
@@ -513,6 +522,7 @@ def _field_defaults() -> dict:
         "kws_threads": 2,
         "wakeword_record": "copy it, take it, grab it, catch it",
         "wakeword_send": "push it, ship it, send it, drop it",
+        "wakeword_realtime": "",
         "wakeword_paste": "paste it, insert it, stick it",
         "wakeword_debug": False,
         "keep_audio_dir": "",

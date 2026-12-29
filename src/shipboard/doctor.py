@@ -189,7 +189,7 @@ def _checks():
     actions = {b.get(key) for b in config.KEY_BINDINGS for key in ("tap", "toggle", "hold")}
     live = bool(actions & {"live", "live_paste"})
     shared = ("numpy", "sherpa_onnx")
-    yield _dependencies("live", shared, live)
+    yield _dependencies("live", ("numpy",) if config.LIVE_ENGINE == "tinyasr" else shared, live)
     yield _dependencies("wake", (*shared, "sentencepiece", "pypinyin"), config.WAKEWORD_ENABLED)
     if config.NOISE_SUPPRESSION:
         from . import ns as _ns
@@ -207,7 +207,7 @@ def _checks():
         yield from _wake_assets()
     playback = live or "playback" in actions
     meter = config.TAP_STOP_SILENCE > 0 and any(
-        (b.get("toggle") or b.get("tap")) in ("record", "record_send")
+        (b.get("toggle") or b.get("tap")) in ("record", "record_send", "realtime_send")
         for b in config.KEY_BINDINGS)
     forced = str(config._CFG.get("record_backend", "auto")).strip().lower()
     ffmpeg = forced == "ffmpeg" or (forced in ("", "auto") and not shutil.which("pw-record"))

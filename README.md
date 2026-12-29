@@ -84,7 +84,30 @@ access or the optional system unit `whisper-guard-unload.service` for
 `whisper-local`. Stopping an already stopped container succeeds.
 
 
+## Real-time microphone dictation
+
+With [TinyASR](contrib/tinyasr/README.md) configured, add
+`wakeword_realtime = "real time"` alongside your other wake phrases or bind
+`realtime_send` to a tap, hold or toggle. Enable wake detection for voice use.
+Use a distinctive phrase to avoid unintended sends. Settings are available in
+`shipboard setup`. Restart after editing TOML.
+
+Repeated drafts paste matching prefixes into the focused window, holding back
+three words for corrections. At stop the remaining text is pasted once,
+`both_send_enter` controls submission, and the full result goes to the clipboard.
+Keep the same field focused and avoid typing or switching panes. On Niri a
+detected window change suppresses further injection. Other desktops follow focus.
+If a revision conflicts with inserted text or injection fails, review the draft
+and replace it from the clipboard. Shipboard never erases earlier input.
+
 ## Live playback transcription
+
+Select `live_engine = "tinyasr"` in TOML for both playback hotkeys and
+`shipboard live`, or use `shipboard live --engine tinyasr --language ru`.
+TinyASR uses your local `tinyasr_dir` and supports ru, en and uk. With
+`live_language = "auto"` it uses `tinyasr_language`. The default engine
+is Nemotron. Use `--engine nemotron --language auto` for language detection.
+The download instructions below apply to Nemotron.
 
 Run `shipboard live` to transcribe what is playing through the current PipeWire
 output. Words appear as you listen. The clipboard holds the session so far,
@@ -203,7 +226,7 @@ hold_threshold = 0.25    # seconds
 | Field | Meaning |
 |---|---|
 | `key` | evdev key name: `pause`, `scrolllock`, `f13`, `rightalt`, … (`""` disables the binding) |
-| `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` |
+| `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` / `realtime_send` |
 | `hold` | action when held past `hold_threshold` |
 | `toggle` | action toggled by presses (overrides `tap` when set) |
 | `hold_threshold` | tap vs hold boundary, seconds |

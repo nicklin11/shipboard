@@ -56,13 +56,14 @@ class Stream:
         self.session = session
         self.words = []
 
-    def update(self, pcm=None):
+    def update(self, pcm=None, *, floating=False):
         if pcm is None:
             data = self.model.finish(self.session)
         else:
             import numpy as np
-            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-            samples *= 1 / 32768
+            samples = np.frombuffer(pcm, dtype="<f4" if floating else "<i2")
+            if not floating:
+                samples = samples.astype(np.float32) * (1 / 32768)
             data = self.model.push(self.session, samples.ctypes.data, samples.size)
         if not data:
             raise RuntimeError("TinyASR decode failed")

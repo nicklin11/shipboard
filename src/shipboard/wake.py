@@ -287,7 +287,10 @@ def _listen(self, stop_event):
                     self._inject_q.put((SCROLL_SEND_ENTER, None))
                     continue
                 _notify("shipboard", f"Wake word detected: {phrase}")
-                self._start_record(wake=True, autosend=action == "record_send")
+                if action == "realtime_send":
+                    self._start_record(wake=True, realtime=True)
+                else:
+                    self._start_record(wake=True, autosend=action == "record_send")
                 timer = None
     finally:
         try:
