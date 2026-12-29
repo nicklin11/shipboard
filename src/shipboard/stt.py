@@ -270,6 +270,10 @@ def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, st
         text = transcribe(wav, language=language) if language else transcribe(wav)
     except Exception as exc:
         raise RuntimeError(f"STT error: {exc}") from exc
+    return copy_transcript(text)
+
+
+def copy_transcript(text: str) -> tuple[str, str]:
     text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")

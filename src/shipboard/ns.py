@@ -64,6 +64,10 @@ class _Chain:
     def poll(self):
         return self._src.poll()
 
+    def send_signal(self, sig):
+        """Stop the source while the filter drains buffered PCM."""
+        self._src.send_signal(sig)
+
     def terminate(self):
         for proc in (self._src, self._filt):
             try:

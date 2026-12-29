@@ -16,6 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 wake = ["sherpa-onnx>=2.0.4", "numpy>=1.24", "sentencepiece", "pypinyin"]
 live = ["sherpa-onnx>=2.0.4", "numpy>=1.24"]
+tinyasr = ["numpy>=1.24"]
 vad = ["webrtcvad-wheels>=2.0.14,<3"]
 
 [project.scripts]
