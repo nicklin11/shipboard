@@ -1,7 +1,10 @@
 # TinyASR microphone validation · issue #65
 
 TinyASR is the intended primary dictation engine. Enable it explicitly during
-validation. Unset `SHIPBOARD_TINYASR_DIR` to return to Whisper. File processing,
+validation. For persistent use set `tinyasr_dir` to the trusted build directory
+and `tinyasr_language` to `ru`, `en` or `uk` above the first `[[key_bind]]`
+in shipboard.toml. Environment variables override these settings. Clear the
+directory setting and restart to return to Whisper. File processing,
 failed-recording retry and batch playback still use Whisper. Live playback
 continues to use Nemotron. No gesture or Enter setting changes are required.
 

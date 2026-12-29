@@ -34,7 +34,7 @@ from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
 from .stt import ClipboardError, _transcribe_copy, copy_transcript
 from .tinyasr import Engine, Recognition
-from .config import SHOW_TRANSCRIPT
+from .config import SHOW_TRANSCRIPT, TINYASR_DIR, TINYASR_LANG
 from .silence import SilenceTimer
 from .vad import new_vad
 from . import ns as _ns
@@ -254,8 +254,7 @@ class _Daemon:
         self.recording = False
         self._session: _Recording | None = None
         self._closing = False
-        root = os.getenv("SHIPBOARD_TINYASR_DIR")
-        self._engine = Engine(Path(root), os.getenv("SHIPBOARD_TINYASR_LANG", "ru")) if root else None
+        self._engine = Engine(Path(TINYASR_DIR).expanduser(), TINYASR_LANG) if TINYASR_DIR else None
         self._stop_event = threading.Event()
         self._live: LiveSession | None = None
         self._playback_ready_at = 0.0
