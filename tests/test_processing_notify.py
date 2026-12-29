@@ -25,7 +25,7 @@ sbd._write_state = lambda **kw: None
 sbd._log = lambda msg: None
 
 
-def _fake_transcribe(wav):
+def _fake_transcribe(wav, **kwargs):
     transcribes["n"] += 1
     return "hello", "hello"
 
@@ -40,7 +40,7 @@ def make_daemon(backdate, mode="toggle", key="rightalt"):
     d = sbd._Daemon()
     tmp = Path(tempfile.mkdtemp(prefix="sb-test-"))
     (tmp / "rec.wav").write_bytes(b"\x00" * 64)
-    d.recording = True
+    d.view = sbd.CaptureView(1, "recording", "key", key=key, mode=mode)
     d._session = sbd._Recording("key", mode, key, False, time.monotonic() - backdate,
                                 object(), tmp, tempfile.TemporaryFile(), "fixture")
     return d
@@ -56,6 +56,8 @@ fails = []
 #    (_key_label title-cases the evdev name: rightalt -> Rightalt)
 d = make_daemon(backdate=2.5)
 d._finish_record()
+d._processing.result(timeout=3)
+d.shutdown()
 msgs = processing_msgs()
 if not msgs or not msgs[0].startswith("Processing speech... (toggle Rightalt, "):
     fails.append(f"provenance: {msgs!r}")
@@ -69,6 +71,8 @@ notifs.clear()
 sbd.MAX_HOLD = 2.0
 d = make_daemon(backdate=3.0)
 d._finish_record()
+d._processing.result(timeout=3)
+d.shutdown()
 msgs = processing_msgs()
 if not msgs or "hit max_hold 2s" not in msgs[0]:
     fails.append(f"max_hold provenance: {msgs!r}")
@@ -82,11 +86,13 @@ transcribes["n"] = 0
 d = make_daemon(backdate=2.5)
 d._finish_record()
 d._finish_record()  # concurrent loser: claim already taken
+d._processing.result(timeout=3)
+d.shutdown()
 if stops["n"] != 1 or transcribes["n"] != 1:
     fails.append(f"single-claim: stops={stops['n']} transcribes={transcribes['n']}")
 if len(processing_msgs()) != 1:
     fails.append(f"single-claim: {len(processing_msgs())} Processing notifications")
-if d.recording:
+if d.view.recording:
     fails.append("single-claim: recording flag not cleared")
 
 if fails:

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from urllib import request as urllib_request
 
+from .lifecycle import Paste, Stop, WakeStart
 from .actions import _notify
 from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
                      SCROLL_SEND_ENTER, WAKEWORD_ACTION, WAKEWORD_COOLDOWN,
@@ -19,7 +20,7 @@ from .config import (CHANNELS, KWS_THREADS, MAX_HOLD, RATE, RECORD_TARGET,
 from .logstate import _log, _write_state
 from .silence import SilenceTimer
 from .vad import new_vad
-from .ns import open_stream
+from .ns import close_stream, open_stream, read_frame
 
 _WAKE_MODELS_DIR = Path.home() / ".local/share/shipboard/models"
 _WAKE_VENV = Path.home() / ".local/share/shipboard-venv"
@@ -207,24 +208,27 @@ def _listen(self, stop_event):
            str(CHANNELS), "--format", "s16", "--raw", "-"]
     if RECORD_TARGET:
         cmd += ["--target", RECORD_TARGET]
+    if stop_event.is_set():
+        return
     try:
         proc = open_stream(cmd)
     except RuntimeError as exc:
         return str(exc)
     except OSError:
         return "cannot start pw-cat, check PipeWire tools"
-    import atexit
-    atexit.register(proc.terminate)
 
     last_trigger = 0.0
+    timer_generation = None
     timer = None
     vad = None
     announced = False
     next_level_log = 0.0
     try:
         while not stop_event.is_set():
+            view = self.view
             try:
-                raw = proc.stdout.read(int(RATE * CHANNELS * 2 * 0.08))  # 80 ms
+                raw = read_frame(proc.stdout, int(RATE * CHANNELS * 2 * 0.08),
+                                 lambda: not stop_event.is_set())
                 if not raw:
                     code = proc.poll()
                     detail = "EOF" if code is None else f"exit {code}"
@@ -254,13 +258,16 @@ def _listen(self, stop_event):
             # While a wake-triggered recording is running: stop on silence
             # or the max-record cap. Silence is ignored during the post-
             # trigger grace period (user needs a beat to start dictating).
-            gen = self._rec_gen
-            if self.recording and self.wake_rec:
+            if view is not self.view or stop_event.is_set():
+                continue
+            gen = view.generation
+            if view.wake_started is not None:
                 # wakeword_stop_silence=0 disables auto-stop: the recording
                 # ends by key press (wake_key) or the MAX_HOLD cap below.
                 if WAKEWORD_STOP_SILENCE > 0:
-                    if timer is None or timer.start != self.rec_t0:
-                        timer = SilenceTimer(self.rec_t0, WAKEWORD_GRACE,
+                    if timer is None or timer_generation != gen:
+                        timer_generation = gen
+                        timer = SilenceTimer(view.wake_started, WAKEWORD_GRACE,
                                              WAKEWORD_STOP_SILENCE, _WAKE_SILENCE_RMS)
                         vad = new_vad()
                     if vad is not None and len(raw) != vad.size * 4:
@@ -269,13 +276,13 @@ def _listen(self, stop_event):
                     stop, meter = timer.feed(now, rms, speech)
                     _write_state(listener="listening", read=now, meter=meter, gen=gen)
                     if stop:
-                        self._finish_record(generation=gen, reason="silence")
-                if now - self.rec_t0 > MAX_HOLD:
-                    self._finish_record(generation=gen, reason="max_hold")
+                        self.requests.put(Stop(gen, "silence"))
+                if now - view.wake_started > MAX_HOLD:
+                    self.requests.put(Stop(gen, "max_hold"))
                 continue
 
             _write_state(listener="listening", read=now)
-            if self.recording or now - last_trigger < WAKEWORD_COOLDOWN:
+            if view.busy or now - last_trigger < WAKEWORD_COOLDOWN:
                 continue
             phrase = detector.feed(audio)
             if phrase:
@@ -284,14 +291,11 @@ def _listen(self, stop_event):
                 _log(f"wakeword: DETECTED -> {action}")
                 if action == "paste":
                     _notify("shipboard", f"Paste (wake word: {phrase})")
-                    self._inject_q.put((SCROLL_SEND_ENTER, None))
+                    self.requests.put(Paste(gen, SCROLL_SEND_ENTER))
                     continue
                 _notify("shipboard", f"Wake word detected: {phrase}")
-                self._start_record(wake=True, autosend=action == "record_send")
+                self.requests.put(WakeStart(gen, action == "record_send"))
                 timer = None
     finally:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+        close_stream(proc)
     _log("wakeword: listener stopped")

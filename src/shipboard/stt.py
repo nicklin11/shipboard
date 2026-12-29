@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import CancelledError
 import json
 import re
 import subprocess
@@ -262,7 +263,8 @@ class ClipboardError(RuntimeError):
     """Recognition succeeded but the clipboard could not be updated."""
 
 
-def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, str]:
+def _transcribe_copy(wav: Path, *, language: str | None = None,
+                     cancel: threading.Event | None = None) -> tuple[str, str]:
     """Transcribe -> normalize -> copy to clipboard. Returns (text, preview), where preview is
     what may be shown/logged: a text prefix only if show_transcript is on.
     Raises RuntimeError with a user-facing message on any failure."""
@@ -273,6 +275,8 @@ def _transcribe_copy(wav: Path, *, language: str | None = None) -> tuple[str, st
     text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError
     try:
         copy_to_clipboard(text)
     except Exception as exc:

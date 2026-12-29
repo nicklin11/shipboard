@@ -212,10 +212,10 @@ def _daemon_main() -> int:
     daemon = _Daemon()
 
     def _terminate(signum, _frame):
-        # Unwind through run() so the finally below reaps the recorder and the
-        # interpreter exits normally (atexit then terminates the wake pw-cat).
-        raise KeyboardInterrupt
+        # Never unwind midway through acquiring or transferring a recorder.
+        daemon.exit_requested = True
 
+    signal.signal(signal.SIGINT, _terminate)
     signal.signal(signal.SIGTERM, _terminate)
     try:
         daemon.run()

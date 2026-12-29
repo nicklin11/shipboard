@@ -35,7 +35,9 @@ assert "failed" in status(), status()
 assert "shipboard[wake]" in status()
 state._write_state(state="recording", trigger="wake", started=10., generation=1)
 proc = MagicMock()
-daemon = MagicMock(recording=True, wake_rec=True, rec_t0=10., _rec_gen=1)
+daemon = MagicMock()
+daemon.view.generation = 1
+daemon.view.wake_started = 10.
 np = MagicMock()
 np.sqrt.return_value = .1
 
@@ -55,12 +57,13 @@ with (patch.dict(sys.modules, numpy=np, sherpa_onnx=MagicMock()),
       patch.object(wake, "_ensure_sherpa_model", return_value=True),
       patch.object(wake, "_ensure_sherpa_keywords", return_value=True),
       patch.object(wake, "_SherpaKws"), patch.object(wake, "_notify"),
+      patch.object(wake, "read_frame", lambda pipe, size, active: pipe.read(size)),
       patch.object(wake.subprocess, "Popen", return_value=proc),
       patch.object(wake.time, "monotonic", return_value=11.)):
     wake._wake_listen(daemon, threading.Event())
 assert "audio stream ended" in status()
 proc.terminate.assert_called_once()
-daemon._finish_record.assert_not_called()
+daemon.requests.put.assert_not_called()
 with patch.object(state.time, "monotonic", return_value=12.):
     state._write_state(listener="listening", read=12.)
     state._write_state(listener="listening", read=12.1)
