@@ -35,9 +35,13 @@ class Output:
         self.target = None if DRY_RUN else focus()
         self.editor = None
         self.ime = None
+        self.blocked = False
         if self.target and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
-            self.ime = ime.connect()
-        if not self.ime and self.target and self.target[1]:
+            try:
+                self.ime = ime.connect()
+            except ime.UnsafeContext:
+                self.blocked = True
+        if not self.blocked and not self.ime and self.target and self.target[1]:
             try:
                 self.editor = Editor(self.target[1])
             except OSError:
@@ -45,7 +49,6 @@ class Output:
         self.finished = False
         self.cancel = threading.Event()
         self.written = ""
-        self.blocked = False
         self.condition = threading.Condition()
         self.pending = None
         self.worker = None

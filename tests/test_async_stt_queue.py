@@ -328,6 +328,7 @@ def test_failed_handoff_releases_slot_and_saves_audio(daemon, monkeypatch, stage
 
 
 def setup_realtime(d, monkeypatch):
+    monkeypatch.delenv("SHIPBOARD_REALTIME_IME", raising=False)
     d._engine = Mock()
     factory = Mock(side_effect=lambda *args: Mock())
     monkeypatch.setattr(sb, "Recognition", factory)

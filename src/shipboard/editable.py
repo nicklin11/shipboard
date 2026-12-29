@@ -63,6 +63,9 @@ def focused_field(pid, api):
     class Field:
         def snapshot(self):
             node.clear_cache()
+            if (node.get_role() not in (api.Role.ENTRY, api.Role.TEXT)
+                    or "EditableText" not in node.get_interfaces()):
+                raise RuntimeError("Unsafe field role")
             states = node.get_state_set()
             count = node.get_character_count()
             if (not all(states.contains(s) for s in (state.FOCUSED, state.EDITABLE))
@@ -103,15 +106,14 @@ def focused_field(pid, api):
             break
         node = stack.pop()
         if node.get_state_set().contains(state.FOCUSED):
-            if node.get_role() in (api.Role.ENTRY, api.Role.TEXT) and "EditableText" in node.get_interfaces():
-                return Field()
-            break
+            return Field()
         stack.extend(children(node))
     raise RuntimeError("No focused plain text field")
 
 
 if __name__ == "__main__":
     import sys
+
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi

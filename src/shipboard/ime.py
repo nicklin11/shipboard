@@ -18,6 +18,10 @@ def string(data):
     return words(len(data) + 1) + data + bytes(4 - len(data) % 4)
 
 
+class UnsafeContext(Exception):
+    """An observed field cannot safely be replaced by another backend."""
+
+
 class Preedit:
     def __init__(self, sock):
         self.sock = sock
@@ -25,6 +29,8 @@ class Preedit:
         self.serial = 0
         self.active = self.lost = self.visible = False
         self.sensitive = False
+        self.context = None
+        self.changed = False
 
     def send(self, obj, opcode, args=b""):
         self.sock.sendall(words(obj, ((8 + len(args)) << 16) | opcode) + args)
@@ -71,6 +77,17 @@ class Preedit:
             self.active = True
         elif op in (1, 6):  # deactivate / unavailable
             self.lost = True
+        elif op == 2:  # surrounding_text, cursor and anchor in UTF-8 bytes
+            size, = struct.unpack_from("=I", data)
+            cursor, anchor = struct.unpack("=II", data[-8:])
+            if not size or 4 + ((size + 3) & ~3) + 8 != len(data) or cursor >= size:
+                self.changed = True
+                return
+            # Ignore wire padding and keep no surrounding text.
+            context = (hash(bytes(data[4:4 + size])), cursor)
+            if cursor != anchor or (self.context is not None and context != self.context):
+                self.changed = True
+            self.context = context
         elif op == 4:
             hints, purpose = struct.unpack("=II", data)
             self.sensitive |= bool(hints & 0xc0 or purpose in (8, 9))
@@ -98,7 +115,7 @@ class Preedit:
 
     def update(self, text, final=False, *, cancelled=None):
         self.sync()
-        if self.lost or self.sensitive:
+        if self.lost or self.sensitive or (self.changed and (text or final)):
             raise OSError("Input context changed")
         data = text.encode()
         if len(data) > 4000:
@@ -132,7 +149,10 @@ def connect():
     display = os.getenv("WAYLAND_DISPLAY")
     if not display:
         return None
-    ime = Preedit(socket.socket(socket.AF_UNIX))
+    try:
+        ime = Preedit(socket.socket(socket.AF_UNIX))
+    except OSError:
+        return None
     try:
         ime.sock.settimeout(0.25)
         ime.sock.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], display))
@@ -141,4 +161,6 @@ def connect():
     except (OSError, KeyError, struct.error):
         pass
     ime.close()
+    if ime.active or ime.sensitive or ime.lost or ime.changed:
+        raise UnsafeContext
     return None

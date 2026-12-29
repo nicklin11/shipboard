@@ -1,11 +1,10 @@
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from shipboard import realtime
-
-from shipboard.editable import Range
+from shipboard.editable import Range, focused_field
 
 
 class Field:
@@ -68,6 +67,7 @@ with (patch.object(realtime, "focus", return_value=(7, 42)) as focus,
             editor.replace.assert_not_called()
 
 from io import BytesIO
+
 from shipboard import config, tinyasr
 from shipboard.live import model
 
@@ -84,6 +84,7 @@ with (patch.object(config, "TINYASR_DIR", "/fixture"),
 
 # A blocked paste must leave recognition free to enqueue newer previews.
 from threading import Event
+
 started, release = Event(), Event()
 with patch.object(realtime, "focus", return_value=None):
     out = realtime.Output()
@@ -115,3 +116,26 @@ with (patch.object(realtime, "focus", return_value=None),
             assert not out.finish("final", True)
     factory.assert_not_called()
     copy.assert_called_once_with("final")
+
+# Some toolkits change the role on an existing accessible object.
+
+api = Mock()
+desktop = api.get_desktop.return_value
+desktop.get_child_count.return_value = 1
+node = desktop.get_child_at_index.return_value
+node.get_process_id.return_value = 42
+node.get_role.return_value = api.Role.ENTRY
+node.get_interfaces.return_value = ["EditableText", "Text"]
+node.get_character_count.return_value = node.get_n_selections.return_value = 0
+node.get_caret_offset.return_value = 0
+api.Text.get_text.return_value = ""
+owned = Range(focused_field(42, api))
+node.get_role.return_value = api.Role.PASSWORD_TEXT
+try:
+    owned.replace("", "unsafe")
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Password field accepted")
+node.insert_text.assert_not_called()
+assert api.Text.get_text.call_count == 1

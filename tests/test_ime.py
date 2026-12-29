@@ -80,3 +80,45 @@ with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
         assert drafts == ([ime.string(b"") + ime.words(0, 0)] if case == "release" else [])
         assert sum(c.args[1] == 0 for c in client.send.call_args_list) == (case == "release")
         client.sock.close.assert_called_once()
+
+# A context lost during bind must not redirect this utterance to AT-SPI.
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1", WAYLAND_DISPLAY="test",
+                 XDG_RUNTIME_DIR="/tmp"),
+      patch.object(realtime, "focus", return_value=(7, 42)),
+      patch.object(ime.socket, "socket") as sock,
+      patch.object(realtime, "Editor") as editor,
+      patch.object(realtime, "copy_to_clipboard") as copy):
+    def interrupted(client):
+        client.event(0, b"")
+        client.event(1, b"")
+        return False
+
+    with patch.object(ime.Preedit, "bind", interrupted):
+        out = realtime.Output()
+        assert not out.finish("final", True)
+        editor.assert_not_called()
+        copy.assert_called_once_with("final")
+        sock.return_value.close.assert_called_once()
+
+# Surrounding-text offsets are UTF-8 bytes. Identical reports are harmless.
+for change in ("selection", "caret", "typing"):
+    client = context()
+    original = ime.string("яa".encode()) + ime.words(2, 2)
+    client.event(2, original)
+    client.update("draft")
+    client.event(2, original)
+    client.update("revision")
+    client.event(2, {
+        "selection": ime.string("яa".encode()) + ime.words(2, 3),
+        "caret": ime.string("яa".encode()) + ime.words(3, 3),
+        "typing": ime.string("яb".encode()) + ime.words(2, 2),
+    }[change])
+    client.send.reset_mock()
+    try:
+        client.update("final", True)
+    except OSError:
+        pass
+    else:
+        raise AssertionError(change)
+    client.send.assert_not_called()
+    client.close()

@@ -137,7 +137,9 @@ protocol events. Brave Origin did not activate in the test session.
 The IME sends one final commit and never presses Enter. Existing AT-SPI
 Enter settings still apply on fallback. Once bound to a field, Shipboard
 stops inline updates on reported focus loss, password/PIN or sensitive
-hints, or protocol failure. Clients must report these changes correctly.
+hints, or protocol failure. A reported selection or change to the caret or
+surrounding text also blocks insertion. Clients can omit these reports.
+If the IME loses its target during setup, delivery stays clipboard-only.
 The final transcript still goes to the clipboard. Drafts show up to the
 last 4,000 UTF-8 bytes. Longer finals stay on the clipboard. Check the
 field before pasting because Wayland does not confirm application edits.
