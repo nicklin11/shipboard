@@ -498,3 +498,55 @@ def test_rightalt_stops_on_down_with_real_owner_cleanup(daemon, monkeypatch):
     stt.copy_to_clipboard.assert_called_once()
     sb.send_keys.assert_not_called()
     assert not d._key_down and not d._pending_hold and not d._pending_tap
+
+
+@pytest.mark.parametrize("case", ["changed", "same", "disabled", "empty",
+                                  "focus", "cancelled", "delivery_error", "stt_error"])
+def test_realtime_ptt_release(daemon, monkeypatch, case):
+    d = daemon
+    setup_realtime(d, monkeypatch)
+    monkeypatch.setenv("SHIPBOARD_REALTIME_IME", "1")
+    client = Mock()
+    connect = Mock(return_value=client)
+    monkeypatch.setattr(realtime.ime, "connect", connect)
+    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", case != "disabled")
+    monkeypatch.setattr(d, "_binding_for", lambda code: {
+        "key": "rightalt", "hold": "realtime_send", "hold_threshold": .1})
+    monkeypatch.setattr(sb, "_still_pressed", lambda devices, code: True)
+
+    d._on_key_press(100, 1)
+    d._expire_pending_holds(1.2, [])
+    session = d._session
+    events = Mock()
+    editor = realtime.Editor.return_value
+    events.attach_mock(editor.replace, "replace")
+    events.attach_mock(editor.enter, "enter")
+    events.attach_mock(session.recognition.finish, "recognize")
+    session.output.preview("draft")
+    events.reset_mock()
+    final = {"same": "draft", "empty": " "}.get(case, "final")
+    session.recognition.finish.return_value = final
+    if case == "focus":
+        realtime.focus.return_value = (8, 42)
+    if case == "cancelled":
+        session.recognition.finish.side_effect = lambda: (d._stop_event.set(), final)[1]
+    if case == "delivery_error":
+        editor.replace.side_effect = RuntimeError("Cannot verify editable range")
+    if case == "stt_error":
+        session.recognition.finish.side_effect = RuntimeError("TinyASR failed")
+
+    d._on_key_release(100, 1.3)
+    d._on_key_release(100, 1.4)
+    complete(d)
+    sb.send_keys.assert_not_called()
+    if case == "disabled":
+        connect.assert_called_once_with()
+        assert client.update.call_args.args == ("final", True)
+    else:
+        connect.assert_not_called()
+    if case in ("changed", "same"):
+        assert events.mock_calls == [
+            call.recognize(), call.replace("draft", final), call.enter(final)]
+    else:
+        editor.enter.assert_not_called()
+    session.recognition.finish.assert_called_once_with()

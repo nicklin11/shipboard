@@ -227,7 +227,10 @@ Restart without the variable to revert. **Use only without another input
 method**. A competing connection disrupted the active IME in nested Niri
 26.04. Start with a scratch document and Enter disabled.
 
-For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI.
+For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI unless
+a hold binding has `both_send_enter` enabled. Those recordings use AT-SPI
+from the start so the same verified field can receive Activate after final
+delivery. If the field cannot be verified, the final stays on the clipboard.
 The application must enable text-input-v3. In a fresh VSCodium process,
 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`
 worked in an isolated session. **Editors can autosave interim drafts**.

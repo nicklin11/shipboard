@@ -30,13 +30,15 @@ def clean(text):
 
 
 class Output:
-    def __init__(self, *, deferred=False):
+    def __init__(self, *, deferred=False, allow_ime=True):
         self.deferred = deferred
         self.target = None if DRY_RUN else focus()
         self.editor = None
         self.ime = None
         self.blocked = False
-        if self.target and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
+        # Submit-enabled PTT needs the same verified AT-SPI field from the
+        # first draft through Activate. Wayland only supports committing text.
+        if self.target and allow_ime and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
             try:
                 self.ime = ime.connect()
             except ime.UnsafeContext:
