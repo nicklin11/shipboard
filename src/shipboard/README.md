@@ -1,116 +1,45 @@
-# shipboard
+# Shipboard internals
 
-Voice input daemon for agent TUIs: hold-to-talk transcription with a
-paste-and-send mode, wired straight into your keyboard via evdev.
+See the [project README](../../README.md) for installation, configuration, and CLI usage. This page describes the package structure rather than duplicating the user guide.
 
-Part of [shipboard](../README.md). Requires the local whisper.cpp server
-(see the parent compose file and wake proxy).
+## Architecture
 
-## How it works
+| Module | Responsibility |
+|---|---|
+| `daemon.py` | Input event loop, recording lifecycle, trigger dispatch and FIFO transcription |
+| `audio.py` | Audio capture and recorder lifecycle, including optional noise suppression |
+| `stt.py` | Whisper HTTP requests, server wake-up, transcript parsing and the transcribe-and-copy helper |
+| `actions.py` | Text normalization, clipboard, notifications and key injection wrappers |
+| `platform_adapters.py` | Platform-specific capture, clipboard, notification and injection implementations |
+| `config.py` | Configuration loading, validation and key bindings |
+| `wake.py`, `vad.py`, `ns.py`, `silence.py` | Wake-word detection, endpoint detection and audio filtering |
+| `live/` | Streaming playback transcription and delivery |
+| `locks.py`, `failed.py`, `logstate.py` | Lock files, failed recording retention and runtime state/logging |
+| `backend.py` | Whisper container and service management |
+| `cli.py`, `setup_tui.py`, `doctor.py` | Commands, interactive configuration and diagnostics |
 
-The daemon reads evdev keys directly (defaults: `KEY_PAUSE` for record,
-`KEY_SCROLLLOCK` for send), so it works identically on any Wayland/X11
-compositor (niri, Hyprland, sway, …) with no compositor-specific code. The
-triggers are configurable via `key_record` / `key_send` / `key_record_send`
-(evdev key names, e.g. `insert`, `home`, `f13`; empty string disables a
-trigger). Key injection for the send modes uses a uinput virtual keyboard —
-modifier combos are layout-independent, so non-Latin text pastes correctly
-regardless of the active layout.
+## Trigger and delivery modes
 
-## Modes
+Configure `[[key_bind]]` tables in `~/.config/shipboard/shipboard.toml` (or use `shipboard setup`). Each key supports tap, hold and toggle actions; toggle overrides tap. For example:
 
-- **Record key held** (default: **Pause**) — record → whisper → `wl-copy`
-  (clipboard only). With `key_record_mode = "toggle"`, press to start
-  recording and press again to stop and process.
-- **Send key tap** (default: **Scroll Lock**) — paste current clipboard +
-  Enter (send only).
-- **Record + send keys** (default: **Pause + Scroll Lock**) — record →
-  whisper → clipboard → paste → Enter (auto-send after recognition). The keys
-  can be pressed in either order; a 150 ms grace window catches
-  near-simultaneous presses.
-- **Optional third key** (`key_record_send`) — record → clipboard → paste +
-  Enter in one go, while held.
-
-Notifications: Recording… / Processing speech… / Copied… / Sent…
-
-## Dictation symbols
-
-After transcription the text is normalized: spoken punctuation names become
-symbols and get glued to neighbors (`тильда слэш точка конфиг` →
-`~/.config`, `alt dash talk` → `alt-talk`). Russian and English names are
-supported. Disable with `SHIPBOARD_NORMALIZE=0`.
-
-## Run
-
-```bash
-# as a systemd user service
-install -m 0644 shipboard.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now shipboard
-
-# or from a compositor (niri / Hyprland autostart):
-#   spawn-at-startup "shipboard"   /   exec-once = shipboard
+```toml
+[[key_bind]]
+key = "rightalt"
+tap = "paste"
+hold = "record"
+hold_threshold = 0.25
 ```
 
-A single-instance flock guards against double starts.
+`record` transcribes to the clipboard; `record_send` also injects the paste shortcut and optionally Enter; `paste` injects the shortcut for the current clipboard. `live`, `live_paste` and `playback` capture playback output. See the project README for their distinct behavior and wake-word configuration.
 
-## Compositor keybinds
+Automatic paste targets the focused window at delivery time, not necessarily the window focused when recording began. The `send_enter`, `scroll_send_enter` and `both_send_enter` settings control submission. Modifier-key triggers can also fire during ordinary shortcuts.
 
-The daemon does **not** need keybinds — but the compositor should swallow the
-keys so they never reach the focused app (kitty encodes unbound keys as
-`CSI …u` sequences). See the parent README's Troubleshooting section.
+## Recording lifecycle
 
-## Configuration
+The daemon loop owns the capture view, session, finalization and job list. Wake and tap readers publish generation-tagged requests through `lifecycle.py`. The owner submits recorder stop separately from recognition and admits the next capture only after handing the finalized WAV to the single STT worker. The worker runs automatic delivery synchronously and cleans up the session. A successful cancellation of a queued future returns cleanup to the owner.
 
-Settings come from, in order of precedence: built-in defaults < the TOML
-config file (<code>~/.config/shipboard/shipboard.toml</code>) <
-environment variables (<code>SHIPBOARD_*</code>).
+Each session retains a shared flock on `LOCK_PATH` through delivery. Live and one-shot writers require exclusive access. Manual paste shares admission and uses the same exclusive `.delivery` flock as automatic copy and injection. It can therefore run while Whisper is busy. Failed recordings can be retained for `shipboard retry`.
 
-```bash
-shipboard setup   # TUI: edit settings, test STT, compositor snippets,
-                    # restart the daemon (stdlib curses, no dependencies)
-shipboard config   # generate the config file (if missing) and show the
-                    # effective settings
-shipboard status   # daemon state, keys, last transcript
-```
+The Linux daemon uses evdev and the recording path normally uses PipeWire. Platform adapters provide additional implementations for individual operations; this does not imply full daemon support on every platform.
 
-See <code>shipboard.toml.example</code> for the documented template. Point
-<code>whisper_url</code> at a tailnet host to transcribe through a remote
-machine's GPU (see the parent README's Remote use section).
-
-## Manual / debug
-
-```bash
-shipboard --send                 # one-shot paste + Enter (refuses while recording)
-shipboard process /tmp/x.wav     # transcribe an existing file to stdout
-shipboard process /tmp/x.wav --copy   # ...to the clipboard instead
-shipboard --file /tmp/x.wav      # transcribe an existing file (legacy flag)
-SHIPBOARD_DRY_RUN=1 shipboard --send   # print instead of injecting
-```
-
-`process` scales its HTTP timeout to the audio length and refreshes the whisper
-idle marker while the request runs, so long recordings are not cut off by a
-fixed timeout or killed by `whisper-idle-stop.timer`.
-
-## Config
-
-See the env/TOML table in the parent README (`SHIPBOARD_*` variables and the
-matching TOML keys). Highlights:
-
-- **Triggers** — `key_record` (default `pause`), `key_send` (default
-  `scrolllock`), optional `key_record_send`; any of them empty = that trigger
-  is disabled. `key_record_mode` is `hold` (record while held) or `toggle`
-  (press to start / press again to stop).
-- **Paste combo** — `paste_combo` defaults to `ctrl+shift+v` (kitty/browser);
-  modifiers `ctrl`/`shift`/`alt`/`super` plus a final key from `a`–`z`,
-  `0`–`9`, `f1`–`f24`, `v`, `insert`, `enter`, `space`, `tab`, `home`, `end`,
-  `pageup`, `pagedown`, `delete`, `backspace` — e.g. set
-  `SHIPBOARD_PASTE_COMBO=ctrl+v` if your target app wants plain Ctrl+V.
-- **Enter flags** — `send_enter` is the global default; `scroll_send_enter`
-  and `both_send_enter` override it per trigger (all three default on).
-- **Recording** — `max_hold` caps recording length in seconds (single value,
-  stuck-key guard); `record_rate` / `record_channels` control the
-  `pw-record` input (defaults 16000 Hz / 1 ch).
-- **Platform** — `whisper_language` is the language hint sent to the STT
-  server (`auto`/`ru`/`en`/…, `auto` by default); `kws_threads` sets the
-  wake-word (sherpa KWS) onnxruntime thread count (default 2).
+Configuration precedence is built-in defaults, TOML, then environment overrides where supported. See `config.py` and the project README for current options. The tests under `tests/` cover recording lifecycle, trigger timing, STT, platform adapters, audio filters and recovery.

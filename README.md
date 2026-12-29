@@ -208,7 +208,7 @@ hold_threshold = 0.25    # seconds
 
 Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
-clipboard (+Enter per `scroll_send_enter`).
+clipboard (+Enter per `send_enter`).
 
 **Playback hotkeys** use the streaming model for `live` and `live_paste`.
 Set `toggle = "playback"` to record the output until the second press and
@@ -250,7 +250,7 @@ Rules: 1–3 bindings, one action set per key, no overlapping keys.
 | Option | Meaning |
 |---|---|
 | `send_enter` | global default for every paste |
-| `scroll_send_enter` | override for the `paste` action (tap/wake paste) |
+| `scroll_send_enter` | override for wake paste and `--send` |
 | `both_send_enter` | override for `record_send` paths |
 
 ## Wake words
@@ -478,30 +478,46 @@ against how long you actually pause.
 MIT
 
 
-## Async STT queue (issue #22)
+## Recording while Whisper is busy
 
-Capture and STT processing are decoupled. Finalizing a recording (stop recorder,
-validate WAV, transfer ownership) makes capture idle immediately; transcription
-and delivery run in a background worker.
+The daemon accepts a new dictation once the previous recorder has stopped
+and handed off its WAV. One worker transcribes recordings in order. It
+finishes copying, pasting and optionally pressing Enter for each result
+before starting the next request. Automatic paste targets the window focused
+**at delivery time**. Use copy-only bindings when switching windows.
 
-- **Queue**: bounded FIFO, one STT worker by default (no concurrent model loads).
-- **Capacity**: `stt_queue_max` (default `4`) counts **active + queued** jobs.
-  Admission is nonblocking and reserved before capture starts, so a full queue
-  cannot silently discard a finished recording. When full, new capture is
-  refused with an explicit notification.
-- **Ordering**: transcription and delivery are FIFO. Clipboard copy/paste/Enter
-  are serialized through a main-loop delivery acknowledgement; the next job is
-  not delivered before the previous delivery completes.
-- **Cancellation/shutdown**: queued jobs are cancelled; an active in-flight HTTP
-  STT request is not interrupted (bounded by STT timeout), but late delivery is
-  prevented after cancellation/closing wins. Temp files/locks are released by
-  the owning stage.
-- **Status**: `shipboard status` shows capture state, active processing and queue
-  depth independently. Old job completions do not overwrite active capture state.
+- Set `stt_queue_max` in the STT / whisper setup section or above the first
+  `[[key_bind]]` table. The default is 4 and the minimum is 1. Each capture
+  reserves one slot through delivery. If all slots are taken, Shipboard
+  refuses the next recording before opening the microphone and sends a
+  notification. A value of 1 disables overlapping capture and processing.
+- `shipboard status` shows capture and processing independently. Queue depth
+  includes the active job and waiting jobs. A recording being finalized
+  still occupies the capture slot. Playback hotkeys ignore presses buffered
+  during playback transcription. Microphone capture can continue.
+- Key and wake paste and `shipboard --send` explicitly paste the **current
+  clipboard**. They can run during recognition, even if the clipboard still
+  contains an earlier result. They wait for an ongoing clipboard transaction.
+  Clipboard-writing live sessions, one-shot recording, `process` and `retry`
+  require exclusive access and cannot overlap daemon dictation. Output-only
+  live streaming can continue.
+- Recognition and copy failures retain private audio for `shipboard retry`
+  when storage is available. Empty clips and unrecognized speech are skipped.
+  A failed paste leaves the copy available. Shipboard never retries a send
+  automatically.
+- On orderly shutdown, the daemon stops admission, discards unfinished and
+  queued recordings and checks cancellation before copying and sending.
+  It waits for active I/O and cleanup. An HTTP request already running uses
+  the normal duration-scaled timeout (120-second minimum). There is no
+  fixed shutdown deadline. An external action already started cannot be
+  undone. Forced termination can leave temporary audio behind.
 
-Manual smoke test (slow local Whisper): enable filters as usual, set
-autosend/send-enter off for the first pass; hold/tap record A, immediately
-record B and C while A is still processing; confirm A/B/C transcripts are
-delivered in order and no recording is dropped. Then repeat with controlled
-autosend enabled and verify paste/Enter happens in FIFO order in the focused
-target window.
+### Manual acceptance
+
+On an isolated test desktop, enable noise suppression and VAD, choose
+copy-only bindings and use a slow Whisper endpoint. Record A, B and C in
+quick succession and check status and clipboard order. Fill the queue and
+check the refusal notice. Test explicit paste with a harmless clipboard
+during recognition. Repeat with automatic paste in a scratch editor, first
+without Enter, then with Enter. Verify playback readiness, live exclusion,
+failed audio recovery and shutdown during both capture and recognition.

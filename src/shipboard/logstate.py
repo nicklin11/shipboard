@@ -173,7 +173,9 @@ def _status_main(verbose=False) -> int:
         cap = st.get('capture')
         if cap:
             print(f"capture:   {cap}")
-        print(f"processing:{' active' if st.get('processing_active') else ' idle'} | queue depth {st.get('queue_depth', 0)} (queued {st.get('queued_jobs', 0)})")
+        processing = "active" if st.get("processing_active") else "idle"
+        print(f"processing: {processing} | queue depth {st.get('queue_depth', 0)}"
+              f" (queued {st.get('queued_jobs', 0)})")
         print(f"last:      {st.get('state', 'unknown')} @ "
               + time.strftime("%H:%M:%S", time.localtime(st.get("ts", 0))))
     if verbose:

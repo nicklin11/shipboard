@@ -239,6 +239,14 @@ def _drive(feeds):
     return out.getvalue(), tomllib.loads(_TMP_CONFIG.read_text())
 
 
+st._CFG["stt_queue_max"] = 7
+_, parsed = _drive(["s", "q"])
+check(parsed["stt_queue_max"] == 7, "CLI save lost existing queue capacity")
+out, parsed = _drive(["2", "1", "5", "q", "s", "q"])
+check("STT queue capacity" in out and parsed["stt_queue_max"] == 5,
+      "CLI queue edit did not persist")
+st._CFG.clear()
+
 # 4a. field edit path (section 1 -> field 2 = min_recording -> 0.4)
 out, parsed = _drive(["1", "2", "0.4", "q", "s", "q"])
 check("Recording & keys" in out, "home: section 1 not shown")
