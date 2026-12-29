@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from shipboard import audio, daemon, tinyasr
+from shipboard import audio, daemon, failed, tinyasr
 
 native = Mock()
 native.finish.return_value = b'[{"type":"commit","words":[{"text":"last"}]}]'
@@ -75,7 +75,10 @@ assert len(drafts) == 2
 worker = tinyasr.Recognition(engine, drafts.append)
 for i in range(64):
     worker.feed(b"xx")
-worker.start()
+with engine.lock:
+    worker.start()
+    worker.end_input()
+    worker.end_input()
 assert worker.finish() == "final text"
 assert received[2:] == [b"xx"] * 64
 
@@ -99,4 +102,31 @@ with (patch.object(daemon, "KEEP_AUDIO_DIR", None), patch.object(daemon, "_notif
     worker.finish.assert_called_once()
     copy.assert_called_once_with("final text", cancel=d._stop_event)
     whisper.assert_not_called()
+    send.assert_not_called()
+
+# Overflow invalidates the transcript but the recorder's WAV survives for retry.
+d = daemon._Daemon()
+tmp = Path(tempfile.mkdtemp())
+path = tmp / "rec.wav"
+with wave.open(str(path), "wb") as wav:
+    wav.setparams((1, 2, 16000, 0, "NONE", ""))
+    wav.writeframes(pcm)
+worker = tinyasr.Recognition(engine, drafts.append)
+with engine.lock:
+    worker.start()
+    for _ in range(65):
+        worker.feed(b"xx")
+d._session = daemon._Recording("key", "hold", "rightalt", False, time.monotonic()-5,
+                              proc, tmp, tempfile.TemporaryFile(), "overflow", None, False, worker)
+original = path.read_bytes()
+recovery = Path(tempfile.mkdtemp())
+with (patch.object(daemon, "KEEP_AUDIO_DIR", None), patch.object(daemon, "_notify"),
+      patch.object(failed, "FAILED_DIR", recovery),
+      patch.object(daemon, "copy_transcript") as copy, patch.object(daemon, "send_keys") as send):
+    d._finish_record()
+    assert complete(d) == "error"
+    d.shutdown()
+    saved, = failed.list_failed()
+    assert saved.read_bytes() == original
+    copy.assert_not_called()
     send.assert_not_called()

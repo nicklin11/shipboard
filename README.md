@@ -100,6 +100,12 @@ detected window change suppresses further injection. Other desktops follow focus
 If a final revision conflicts with inserted text or injection fails, review the draft
 and replace it from the clipboard. Shipboard never erases earlier input.
 
+TinyASR buffers up to 64 microphone chunks while the decoder is busy.
+Stopping at capacity still lets the decoder process every queued chunk.
+If another chunk arrives while full, Shipboard skips final delivery and
+tries to save the recording for `shipboard retry`. Check any draft already
+inserted before pasting the recovered transcript.
+
 ## Live playback transcription
 
 Select `live_engine = "tinyasr"` in TOML for both playback hotkeys and

@@ -121,11 +121,13 @@ class Engine:
 class Recognition(threading.Thread):
     """The recorder never waits for inference. Overflow invalidates the final."""
 
+    MAX_FRAMES = 64
+
     def __init__(self, engine, preview):
         super().__init__(daemon=True, name="tinyasr")
         self.engine = engine
         self.preview = preview
-        self.frames = queue.Queue(maxsize=64)
+        self.frames = queue.Queue(maxsize=self.MAX_FRAMES + 1)
         self.cancelled = threading.Event()
         self.error = None
         self.text = ""
@@ -139,6 +141,10 @@ class Recognition(threading.Thread):
                 if self.timing:
                     self.captured += 1
                     self.timing.mark("capture", self.captured)
+                # One PCM producer. Only cancellation can add a marker
+                # concurrently, and end_input runs after the recorder stops.
+                if self.frames.qsize() >= self.MAX_FRAMES:
+                    raise queue.Full
                 self.frames.put_nowait(pcm)
             except queue.Full:
                 if self.timing:
@@ -195,14 +201,15 @@ class Recognition(threading.Thread):
         if self.input_closed:
             return
         self.input_closed = True
-        # Capture has stopped. A full queue still contains valid audio, so
-        # wait for space for the end marker instead of reporting a lost frame.
+        # Reserve one slot beyond the PCM limit even while another
+        # session holds the engine lock. Cancellation may already have
+        # queued its own marker, in which case the consumer will exit.
         if not self.cancelled.is_set():
             try:
-                self.frames.put(None, timeout=2)
+                self.frames.put_nowait(None)
             except queue.Full:
-                self.cancel()
-                raise RuntimeError("TinyASR drain timed out") from None
+                if not self.cancelled.is_set():
+                    raise
 
     def finish(self):
         self.end_input()
