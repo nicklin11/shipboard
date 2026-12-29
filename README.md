@@ -93,11 +93,11 @@ Use a distinctive phrase to avoid unintended sends. Settings are available in
 `shipboard setup`. Restart after editing TOML.
 
 Repeated drafts paste matching prefixes into the focused window, holding back
-three words for corrections. At stop the remaining text is pasted once,
+two to six words for corrections. At stop the remaining text is pasted once,
 `both_send_enter` controls submission, and the full result goes to the clipboard.
 Keep the same field focused and avoid typing or switching panes. On Niri a
 detected window change suppresses further injection. Other desktops follow focus.
-If a revision conflicts with inserted text or injection fails, review the draft
+If a final revision conflicts with inserted text or injection fails, review the draft
 and replace it from the clipboard. Shipboard never erases earlier input.
 
 ## Live playback transcription

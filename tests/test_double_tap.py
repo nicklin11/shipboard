@@ -90,6 +90,17 @@ class DoubleTapTests(unittest.TestCase):
         d._expire_pending_taps(self.clock.now)
         d._do_action.assert_called_once()
 
+    def test_realtime_hold_with_copy_double_tap(self):
+        d = make_daemon(parse_bind(hold="realtime_send"))
+        d._start_record = Mock(return_value=True)
+        self.press(d)
+        self.clock.advance(0.26)
+        d._expire_pending_holds(self.clock.now, [FakeDevice(True)])
+        d._start_record.assert_called_once_with(key="rightalt", mode="hold",
+                                                realtime=True, autosend=False)
+        self.release(d)
+        assert not d._pending_tap
+
     def test_single_tap_deferred_only_until_window_expires(self):
         d = make_daemon(parse_bind())
         d._do_action = Mock()

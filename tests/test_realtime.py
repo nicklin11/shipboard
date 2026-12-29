@@ -13,9 +13,12 @@ with (patch.object(realtime, "focus", return_value=7) as focus,
         copy.reset_mock()
         focus.return_value = 7
         out = realtime.Output()
-        for word in ("five", "six", "seven"):
+        for word in ("five", "six", "eight"):
             out.preview("one two three four " + word)
         assert keys.called and not keys.call_args.kwargs["enter"]
+        out.preview("temporary revision with a different beginning")
+        out.preview("temporary revision with a different beginning")
+        assert not out.blocked
         if outcome == "changed":
             focus.return_value = 8
         final = "new text" if outcome == "revised" else "one two three four seven"
@@ -41,3 +44,25 @@ with (patch.object(config, "TINYASR_DIR", "/fixture"),
     model.stream_audio(BytesIO(bytes(5120)), "ru", lambda *args: results.append(args), "tinyasr")
     assert results == [("one", True), ("two", False), ("two three", True)]
     factory.return_value.close.assert_called_once()
+
+# A blocked paste must leave recognition free to enqueue newer previews.
+from threading import Event
+started, release = Event(), Event()
+with patch.object(realtime, "focus", return_value=7):
+    out = realtime.Output()
+    drafts = []
+
+    def slow_preview(draft):
+        drafts.append(draft)
+        started.set()
+        release.wait(2)
+
+    out.preview = slow_preview
+    out.submit("first")
+    assert started.wait(1)
+    for n in range(500):
+        out.submit(str(n))
+    assert out.pending == "499" and drafts == ["first"]
+    release.set()
+    out.close()
+    assert not out.worker.is_alive()

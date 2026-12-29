@@ -65,7 +65,7 @@ def _watch_devices(exclude: frozenset[str] | set[str] = frozenset()):
             dev = evdev.InputDevice(path)
             caps = dev.capabilities(verbose=False)
             keys = caps.get(evdev.ecodes.EV_KEY, [])
-            if keys and wanted & set(keys):
+            if keys and wanted & set(keys) and getattr(dev, "name", "") != "shipboard-output":
                 devices.append(dev)
                 continue
         except Exception:
@@ -331,7 +331,7 @@ class _Daemon:
                     if output:
                         with self._rec_claim:
                             if not self._closing and self._session and self._session.recognition is recognition:
-                                output.preview(text)
+                                output.submit(text)
                     if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
                         with self._rec_claim:
                             if self._session and self._session.recognition is recognition:
@@ -440,6 +440,8 @@ class _Daemon:
         delivery = "skipped"
         try:
             stop_recording(session.proc)
+            if session.output:
+                session.output.close()
             if duration < MIN_RECORDING:
                 outcome = "short"
                 _write_state(state="idle")
@@ -535,6 +537,8 @@ class _Daemon:
                 _write_state(state="copied")
                 _notify("shipboard", f"Copied: {preview}")
         finally:
+            if session.output:
+                session.output.close()
             if session.recognition:
                 session.recognition.cancel()
             shutil.rmtree(session.directory, ignore_errors=True)
@@ -590,6 +594,8 @@ class _Daemon:
         except Exception as exc:
             session.trace(f"stop_error={type(exc).__name__}")
         finally:
+            if session.output:
+                session.output.close()
             if session.recognition:
                 session.recognition.cancel()
             shutil.rmtree(session.directory, ignore_errors=True)
