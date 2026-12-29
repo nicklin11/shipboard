@@ -133,7 +133,42 @@ def test_long_unicode_write(tmp_path):
     assert "".join(log.read_text() for log in logs) == "🎤" * 7
 
 
+def test_detached_logging_defaults(tmp_path):
+    path = tmp_path / "daemon.log"
+    with patch.object(cli, "DEFAULT_LOG", path), \
+            patch.object(cli, "_daemon_pids", return_value=[]), \
+            patch.object(cli, "_daemon_running", return_value=False), \
+            patch.object(cli.subprocess, "run") as systemctl, \
+            patch.object(cli.subprocess, "Popen") as spawn:
+        systemctl.return_value.returncode = 3
+        for command in ("start", "daemon", "restart"):
+            assert run(command) == 0
+            assert spawn.call_args.args[0][-1] == f"--log={path}"
+            assert run(command, "--no-log") == 0
+            assert spawn.call_args.args[0][-1] == "shipboard"
+        systemctl.return_value.returncode = 0
+        spawn.reset_mock()
+        assert run("restart") == 0
+        spawn.assert_not_called()
+
+
+def test_follow_warns_about_inactive_file(tmp_path):
+    path = tmp_path / "old.log"
+    path.touch()
+    with patch.object(cli, "_daemon_running", return_value=True), \
+            patch.object(cli, "_current_state") as state, \
+            patch.object(cli.subprocess, "run") as tail:
+        tail.return_value.returncode = 0
+        for active, warning in [(None, "disabled"), ("/other.log", "/other.log"), (str(path), "")]:
+            state.return_value = {"log_path": active}
+            with redirect_stderr(io.StringIO()) as errors:
+                assert run("logs", "-f", str(path)) == 0
+            err = errors.getvalue()
+            assert (warning in err) if warning else not err
+
+
 if __name__ == "__main__":
-    for check in (test_foreground_rotation, test_detached_rotation_and_follow, test_long_unicode_write):
+    for check in (test_foreground_rotation, test_detached_rotation_and_follow, test_long_unicode_write,
+                  test_detached_logging_defaults, test_follow_warns_about_inactive_file):
         with tempfile.TemporaryDirectory() as directory:
             check(Path(directory))

@@ -16,11 +16,13 @@ Integration points (swap these in shipboard.py to go cross-platform):
 
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -146,8 +148,29 @@ class InjectBackend:
         self._fn(combo, enter)
 
 
+_keyboard_lock = threading.Lock()
+_keyboard = None
+
+
+def _keyboard_device():
+    """One write-only device. Opening the corresponding read node can cost 2 s."""
+    global _keyboard
+    if _keyboard is None:
+        from evdev import UInput
+
+        class OutputKeyboard(UInput):
+            def _find_device(self, fd):
+                # evdev's optional InputDevice is only for reading events.
+                return None
+
+        _keyboard = OutputKeyboard(name="shipboard-output")
+        atexit.register(_keyboard.close)
+        time.sleep(0.12)  # let the compositor discover this device once
+    return _keyboard
+
+
 def _inject_uinput(combo: str, enter: bool) -> None:
-    from evdev import UInput, ecodes
+    from evdev import ecodes
 
     parts = combo.split("+")
     keys = _full_combo_keys()
@@ -161,31 +184,45 @@ def _inject_uinput(combo: str, enter: bool) -> None:
         mods.append(ecodes.ecodes[name])
     key = ecodes.ecodes[keys[parts[-1]]]
 
-    with UInput() as ui:
-        delay = 0.03
-        # Paste combo (modifiers + key) held together only.
-        for code in mods:
-            ui.write(ecodes.EV_KEY, code, 1)
-            ui.syn()
-        ui.write(ecodes.EV_KEY, key, 1)
+    global _keyboard
+    with _keyboard_lock:
+        ui = _keyboard_device()
+        try:
+            _write_combo(ui, ecodes, mods, key, enter)
+        except Exception as exc:
+            # Drop a device that might still have keys down. Never retry a
+            # partially delivered shortcut through another backend.
+            _keyboard = None
+            atexit.unregister(ui.close)
+            ui.close()
+            raise RuntimeError("uinput shortcut interrupted") from exc
+
+
+def _write_combo(ui, ecodes, mods, key, enter):
+    delay = 0.03
+    # Paste combo (modifiers + key) held together only.
+    for code in mods:
+        ui.write(ecodes.EV_KEY, code, 1)
+        ui.syn()
+    ui.write(ecodes.EV_KEY, key, 1)
+    ui.syn()
+    time.sleep(delay)
+    # Release the whole combo BEFORE Enter, so Enter is a plain,
+    # unmodified key. Holding modifiers while pressing Enter makes the
+    # terminal encode a "modified Enter" (Kitty protocol CSI-u) which
+    # apps like the Hermes TUI render as literal text instead of acting on.
+    ui.write(ecodes.EV_KEY, key, 0)
+    ui.syn()
+    for code in mods:
+        ui.write(ecodes.EV_KEY, code, 0)
+        ui.syn()
+    if enter:
+        time.sleep(delay)
+        ui.write(ecodes.EV_KEY, ecodes.ecodes["KEY_ENTER"], 1)
         ui.syn()
         time.sleep(delay)
-        # Release the whole combo BEFORE Enter, so Enter is a plain,
-        # unmodified key. Holding modifiers while pressing Enter makes the
-        # terminal encode a "modified Enter" (Kitty protocol CSI-u) which
-        # apps like the Hermes TUI render as literal text instead of acting on.
-        ui.write(ecodes.EV_KEY, key, 0)
+        ui.write(ecodes.EV_KEY, ecodes.ecodes["KEY_ENTER"], 0)
         ui.syn()
-        for code in mods:
-            ui.write(ecodes.EV_KEY, code, 0)
-            ui.syn()
-        if enter:
-            time.sleep(delay)
-            ui.write(ecodes.EV_KEY, ecodes.ecodes["KEY_ENTER"], 1)
-            ui.syn()
-            time.sleep(delay)
-            ui.write(ecodes.EV_KEY, ecodes.ecodes["KEY_ENTER"], 0)
-            ui.syn()
 
 
 def _inject_wtype(combo: str, enter: bool) -> None:

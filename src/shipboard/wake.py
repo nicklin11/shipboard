@@ -293,7 +293,7 @@ def _listen(self, stop_event):
                     self.requests.put(Paste(gen, SCROLL_SEND_ENTER))
                     continue
                 self._notice(f"Wake word detected: {phrase}")
-                self.requests.put(WakeStart(gen, action == "record_send"))
+                self.requests.put(WakeStart(gen, action == "record_send", action == "realtime_send"))
                 timer = None
     finally:
         close_stream(proc)

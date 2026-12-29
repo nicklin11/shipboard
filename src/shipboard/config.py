@@ -35,31 +35,21 @@ min_recording = 0.5    # seconds; shorter recordings are discarded
 record_rate = 16000    # sample rate for pw-record and the wake listener
 record_channels = 1    # channels for pw-record and the wake listener
 
-# Keys -> behaviour: each physical key maps to tap / hold / toggle.
+# Keys -> behaviour: each physical key maps to tap / hold / toggle / double_tap.
 # tap  = short press (< hold_threshold), hold = long press (>= hold_threshold),
-# toggle = press to start/stop (overrides tap when set). Combine hold+tap or hold+toggle on the same key — idempotent.
+# toggle = press to start/stop (overrides tap when set).
+# double_tap = action on a second press within double_tap_window seconds
+#   (measured from the first release); runs through the toggle lifecycle.
 # actions: "" (off), "record" (record->copy), "record_send" (record->copy->paste+Enter), "paste" (paste clipboard)
 # Playback: "live" (clipboard), "live_paste" (focused window, no Enter)
-# Any key 1-3 bindings, everything optional, no overlapping keys. Example — rightalt tap=copy, hold=send:
+# Any key 1-3 bindings, everything optional, no overlapping keys. Example —
+# rightalt: tap pastes, hold records until release, double-tap toggles record:
 # [[key_bind]]
 # key = "rightalt"
-# tap = "record"
-# hold = "record_send"
-# toggle = ""
-# hold_threshold = 0.25
-# [[key_bind]]
-# key = "f13"
 # tap = "paste"
-# hold = ""
-# toggle = "record"
-# New: key -> behaviour (any 1-3 keys, any combo of tap/hold/toggle, no overlaps).
-# Hold = long press (>= hold_threshold), tap = short press, toggle = press to start/stop (overrides tap).
-# Example — your rightalt: tap=record (copy only), hold=record_send (copy+paste+Enter), tweakable per key:
-# [[key_bind]]
-# key = "rightalt"
-# tap = "record"
-# hold = "record_send"
-# toggle = ""
+# hold = "record"
+# double_tap = "record"
+# double_tap_window = 0.2
 # hold_threshold = 0.25
 
 # Send mode
@@ -94,6 +84,7 @@ kws_threads = 2                   # sherpa KWS: onnxruntime threads
 # each to avoid random triggers; edit with `shipboard setup`):
 wakeword_record = "copy it, take it, grab it, catch it"  # record -> clipboard only
 wakeword_send = "push it, ship it, send it, drop it"     # record -> clipboard -> paste+Enter
+wakeword_realtime = ""  # e.g. real time (requires TinyASR)
 wakeword_paste = "paste it, insert it, stick it"         # paste clipboard + Enter
 # Raw phrase list override, used only when all three keys above are empty:
 # wakeword_keywords = "alter capture:record, alter send:record_send"
@@ -139,6 +130,9 @@ WHISPER_CONTAINER = _cfg("whisper_container", "WHISPER_CONTAINER",
                          "whisper-local")
 WHISPER_LANGUAGE = _cfg("whisper_language", "SHIPBOARD_WHISPER_LANGUAGE",
                         "auto")
+TINYASR_DIR = _cfg("tinyasr_dir", "SHIPBOARD_TINYASR_DIR", "")
+TINYASR_LANG = _cfg("tinyasr_language", "SHIPBOARD_TINYASR_LANG", "ru")
+LIVE_ENGINE = _cfg("live_engine", "SHIPBOARD_LIVE_ENGINE", "nemotron")
 LIVE_LANGUAGE = _cfg("live_language", "SHIPBOARD_LIVE_LANGUAGE", "auto")
 IDLE_MARKER = Path(_cfg("idle_marker", "WHISPER_IDLE_MARKER",
                         "/tmp/whisper-local-last-use"))
@@ -160,8 +154,9 @@ STOP_GUARD = _cfg("stop_guard", "SHIPBOARD_STOP_GUARD", 0.6, float)
 # (no legacy key vars — configure via [[key_bind]] only)
 
 # --- key -> behaviour bindings ---
-_ALLOWED_ACTIONS = {"", "record", "record_send", "paste", "live", "live_paste", "playback"}
+_ALLOWED_ACTIONS = {"", "record", "record_send", "realtime_send", "paste", "live", "live_paste", "playback"}
 _HOLD_THRESHOLD_DEFAULT = 0.25
+_DOUBLE_TAP_WINDOW_DEFAULT = 0.2
 
 def _normalize_action(v) -> str:
     v = str(v or "").strip().lower()
@@ -193,18 +188,32 @@ def _parse_key_bindings(cfg: dict) -> list:
                     return ""
                 if s in _ALLOWED_ACTIONS:
                     return s
-                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/paste/live/live_paste/playback)")
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad action {raw!r} (allowed: record/record_send/realtime_send/paste/live/live_paste/playback)")
             tap = _strict_action(entry.get("tap", ""))
             hold = _strict_action(entry.get("hold", ""))
             toggle = _strict_action(entry.get("toggle", ""))
+            if not isinstance(entry.get("double_tap", ""), str):
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad double_tap action")
+            double_tap = _strict_action(entry.get("double_tap", ""))
             try:
                 thr = float(entry.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
             except Exception:
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad hold_threshold")
-            if thr <= 0 or thr > 5:
+            if not (0 < thr <= 5):
                 raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} hold_threshold out of range (0..5)")
+            window = entry.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+            if type(window) not in (int, float):
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} bad double_tap_window")
+            dt_window = float(window)
+            if not (0 < dt_window <= 5):
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} double_tap_window out of range (0..5)")
+            if double_tap and toggle:
+                raise SystemExit(f"shipboard: [[key_bind]] #{idx+1} cannot combine toggle and double_tap")
             # toggle overrides tap — warn but allow (hold+tap / hold+toggle idempotent: short release=tap/toggle, long=hold)
-            bindings.append({"key": key, "tap": tap, "hold": hold, "toggle": toggle, "hold_threshold": thr})
+            bindings.append({"key": key, "tap": tap, "hold": hold, "toggle": toggle,
+                             "double_tap": double_tap,
+                             "double_tap_window": dt_window,
+                             "hold_threshold": thr})
     else:
         bindings = []
     # no overlapping check
@@ -274,6 +283,7 @@ TAP_START_GRACE = 1.0  # seconds after the tap before silence may count
 _WAKE_WORD_ACTIONS = (
     ("wakeword_record", "record"),
     ("wakeword_send", "record_send"),
+    ("wakeword_realtime", "realtime_send"),
     ("wakeword_paste", "paste"),
 )
 
@@ -372,8 +382,14 @@ _SETUP_SECTIONS = [
          "Docker container to wake before recording", str, "container name"),
         ("whisper_language", "Language",
          "Whisper decode language", str, "auto / ru / en / ..."),
+        ("live_engine", "Playback engine",
+         "Streaming system audio recognition", str, "nemotron / tinyasr"),
         ("live_language", "Playback language",
          "Recognition language for playback hotkeys", str, "auto / ru / en / ..."),
+        ("tinyasr_dir", "TinyASR directory",
+         "Trusted native build for microphone dictation. Leave empty for Whisper", str, "path"),
+        ("tinyasr_language", "TinyASR language",
+         "One recognition language per recording", str, "ru / en / uk"),
         ("prompt", "Prompt",
          "Optional initial hint sent with every request (domain vocabulary)",
          str, "text"),
@@ -391,6 +407,8 @@ _SETUP_SECTIONS = [
          "Say these to record to clipboard only", str, "comma-separated phrases"),
         ("wakeword_send", "Phrases: send",
          "Say these to record + paste + Enter", str, "comma-separated phrases"),
+        ("wakeword_realtime", "Phrases: real-time send",
+         "Stream microphone text to the focused window", str, "comma-separated phrases"),
         ("wakeword_paste", "Phrases: paste",
          "Say these to paste the clipboard", str, "comma-separated phrases"),
         ("wakeword_sherpa_threshold", "Trigger threshold",
@@ -474,7 +492,8 @@ _FIELD_CHOICES = {
     "notify_backend": ["auto", "notify-send", "osascript", "powershell"],
     "clipboard_backend": ["auto", "wl-copy", "xclip", "pbcopy", "clip"],
     "record_backend": ["auto", "pw-record", "ffmpeg"],
-    "wakeword_action": ["record", "record_send"],
+    "live_engine": ["nemotron", "tinyasr"],
+    "wakeword_action": ["record", "record_send", "realtime_send"],
 }
 
 
@@ -485,7 +504,10 @@ def _field_defaults() -> dict:
         "whisper_health_url": "http://127.0.0.1:10301/health",
         "whisper_container": "whisper-local",
         "whisper_language": "auto",
+        "live_engine": "nemotron",
         "live_language": "auto",
+        "tinyasr_dir": "",
+        "tinyasr_language": "ru",
         "record_target": "default",
         "record_rate": 16000,
         "record_channels": 1,
@@ -513,6 +535,7 @@ def _field_defaults() -> dict:
         "kws_threads": 2,
         "wakeword_record": "copy it, take it, grab it, catch it",
         "wakeword_send": "push it, ship it, send it, drop it",
+        "wakeword_realtime": "",
         "wakeword_paste": "paste it, insert it, stick it",
         "wakeword_debug": False,
         "keep_audio_dir": "",
@@ -596,10 +619,17 @@ def _save_config_file(values: dict) -> None:
             if b.get("tap"): lines.append(f"tap = {_toml_str(b['tap'])}")
             if b.get("hold"): lines.append(f"hold = {_toml_str(b['hold'])}")
             if b.get("toggle"): lines.append(f"toggle = {_toml_str(b['toggle'])}")
+            if b.get("double_tap"): lines.append(f"double_tap = {_toml_str(b['double_tap'])}")
             try:
                 thr = float(b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
                 if thr != _HOLD_THRESHOLD_DEFAULT:
                     lines.append(f"hold_threshold = {thr:g}")
+            except Exception:
+                pass
+            try:
+                win = float(b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT))
+                if win != _DOUBLE_TAP_WINDOW_DEFAULT:
+                    lines.append(f"double_tap_window = {win!r}")
             except Exception:
                 pass
     lines.append("")

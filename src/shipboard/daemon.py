@@ -32,10 +32,13 @@ from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
                      KEY_BINDINGS, KEY_DEBOUNCE, LIVE_LANGUAGE, LOCK_PATH, STOP_GUARD, MAX_HOLD, MIN_RECORDING,
                      RATE, RECORD_TARGET, SEND_ENTER, STT_QUEUE_MAX, TAP_START_GRACE,
                      TAP_STOP_SILENCE, WAKEWORD_ENABLED,
-                     _HOLD_THRESHOLD_DEFAULT)
+                     _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
-from .stt import ClipboardError, _transcribe_copy, copy_transcript, transcribe_text
+from .stt import ClipboardError, _transcribe_copy, copy_transcript, prepare_transcript, transcribe_text
+from .realtime import Output
+from .tinyasr import Engine, Recognition
+from .config import SHOW_TRANSCRIPT, TINYASR_DIR, TINYASR_LANG
 from .silence import SilenceTimer
 from .vad import new_vad
 from . import ns as _ns
@@ -65,7 +68,7 @@ def _watch_devices(exclude: frozenset[str] | set[str] = frozenset()):
             dev = evdev.InputDevice(path)
             caps = dev.capabilities(verbose=False)
             keys = caps.get(evdev.ecodes.EV_KEY, [])
-            if keys and wanted & set(keys):
+            if keys and wanted & set(keys) and getattr(dev, "name", "") != "shipboard-output":
                 devices.append(dev)
                 continue
         except Exception:
@@ -148,7 +151,8 @@ def run_record_cycle(autosend: bool, seconds: float = 0.0) -> int:
     if not first_hold_key and KEY_BINDINGS:
         # fallback: any key with tap/record
         for b in KEY_BINDINGS:
-            if b.get("tap") in ("record","record_send") or b.get("toggle") in ("record","record_send"):
+            if any(b.get(k) in ("record", "record_send")
+                   for k in ("tap", "toggle", "double_tap")):
                 first_hold_key = b["key"]
                 break
     tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
@@ -244,6 +248,8 @@ class _Recording:
     id: str
     language: str | None
     enter: bool
+    recognition: Recognition | None = None
+    output: Output | None = None
 
     def trace(self, event: str) -> None:
         elapsed = time.monotonic() - self.started
@@ -258,9 +264,18 @@ class _Finalizing:
     stopped: Future[None]
 
 
+@dataclass(frozen=True)
+class _PendingTap:
+    deadline: float
+    binding: dict
+    generation: int
+    recording: bool
+
+
 class _Daemon:
     def __init__(self) -> None:
         self._session: _Recording | None = None
+        self._engine = Engine(Path(TINYASR_DIR).expanduser(), TINYASR_LANG) if TINYASR_DIR else None
         self._stop_event = threading.Event()
         self._live: LiveSession | None = None
         self._playback_ready_at = 0.0
@@ -282,6 +297,8 @@ class _Daemon:
         self._key_down: dict[int, float] = {}  # code -> down_time
         self._hold_fired: set[int] = set()  # codes where hold threshold already fired
         self._pending_hold: dict[int, float] = {}  # code -> deadline
+        self._pending_tap: dict[int, _PendingTap] = {}  # code -> deferred single-tap deadline
+        self._double_tap_consumed: set[int] = set()  # second press already fired double_tap
         self._last_key_event: dict[int, float] = {}  # code -> last accepted press/release
         self._ignored_down: set[int] = set()  # presses swallowed by debounce
         # quick map code -> binding
@@ -311,7 +328,7 @@ class _Daemon:
 
     def _start_record(self, key: str | None = None, mode: str | None = None,
                       notify_label: str | None = None, *, playback: bool = False,
-                      wake: bool = False, autosend: bool = False) -> bool:
+                      wake: bool = False, autosend: bool = False, realtime: bool = False) -> bool:
         if self.view.busy or self._stop_event.is_set():
             return False
         # Only the owner admits captures. The sole recording/finalizing
@@ -325,18 +342,42 @@ class _Daemon:
         # dir and propagating out of run() into a systemd crash loop.
         lock_fh = None
         tmp_dir: Path | None = None
+        recognition = None
         try:
+            if realtime and not self._engine:
+                raise RuntimeError("realtime_send requires tinyasr_dir")
+            # A draft owns the clipboard from first preview through final paste.
+            # Older FIFO jobs hold shared locks until their delivery completes.
             lock_fh = open_lock(LOCK_PATH)
             try:
-                fcntl.flock(lock_fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                access = fcntl.LOCK_EX if realtime else fcntl.LOCK_SH
+                fcntl.flock(lock_fh, access | fcntl.LOCK_NB)
             except OSError:
                 lock_fh.close()
                 lock_fh = None
+                self._notice("Recording busy — try again after delivery")
                 return False
+            output = Output() if realtime else None
             tmp_dir = Path(tempfile.mkdtemp(prefix="shipboard-"))
             wav = tmp_dir / "rec.wav"
-            proc = record_wav(wav) if playback else start_recording(wav)
+            if not playback and getattr(self, "_engine", None):
+                def preview(text):
+                    current = self._session
+                    if not current or current.recognition is not recognition or self._stop_event.is_set():
+                        return
+                    if output:
+                        output.submit(text)
+                    if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
+                        print("\r\033[K" + text[-72:], end="", file=sys.__stderr__, flush=True)
+
+                recognition = Recognition(self._engine, preview)
+                recognition.start()
+                proc = start_recording(wav, recognition)
+            else:
+                proc = record_wav(wav) if playback else start_recording(wav)
         except Exception as exc:
+            if recognition:
+                recognition.cancel()
             _log(f"record start failed: {type(exc).__name__}")
             if lock_fh is not None:
                 try:
@@ -349,9 +390,9 @@ class _Daemon:
             return False
 
         trigger = "wake" if wake else "playback" if playback else "key"
-        session = _Recording(trigger, mode or ("record_send" if autosend else "record"),
+        session = _Recording(trigger, mode or ("realtime_send" if realtime else "record_send" if autosend else "record"),
                              key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex,
-                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER)
+                             LIVE_LANGUAGE if playback else None, BOTH_SEND_ENTER, recognition, output)
         self._session = session
         generation = self.view.generation + 1
         self.view = CaptureView(generation, "recording", trigger, session.started, key, mode)
@@ -405,7 +446,7 @@ class _Daemon:
                 self._finish_record(generation=event.generation, reason=event.reason)
             elif not self.view.busy:
                 if isinstance(event, WakeStart):
-                    self._start_record(wake=True, autosend=event.autosend)
+                    self._start_record(wake=True, autosend=event.autosend, realtime=event.realtime)
                 elif isinstance(event, Paste):
                     self._manual.submit(self._paste, event.enter)
 
@@ -497,6 +538,10 @@ class _Daemon:
     @staticmethod
     def _cleanup(session: _Recording) -> None:
         try:
+            if session.output:
+                session.output.close()
+            if session.recognition:
+                session.recognition.cancel()
             shutil.rmtree(session.directory)
         except OSError as exc:
             session.trace(f"cleanup_error={type(exc).__name__}")
@@ -559,7 +604,22 @@ class _Daemon:
             session.trace("processing")
             if self._stop_event.is_set():
                 raise CancelledError
-            text = transcribe_text(wav, language=session.language)
+            if session.recognition:
+                if session.proc.error or session.proc.poll() is None:
+                    raise RuntimeError("Incomplete PCM capture")
+                text = session.recognition.finish()
+                if self._stop_event.is_set():
+                    raise CancelledError
+                if session.output:
+                    sent = session.output.finish(text, session.enter)
+                    outcome = "ok"
+                    delivery = "sent" if sent else "copied"
+                    self._notice("Real-time dictation complete" if sent else
+                                 "Check the draft. Full transcript copied without submitting.")
+                    return delivery
+                text = prepare_transcript(text)
+            else:
+                text = transcribe_text(wav, language=session.language)
             outcome = "ok"
             with delivery_lock(LOCK_PATH, self._stop_event):
                 _, preview = copy_transcript(text, cancel=self._stop_event)
@@ -599,7 +659,7 @@ class _Daemon:
     def _playback_busy(self, event) -> bool:
         bind = self._binding_for(event.code)
         if not bind or not any(bind.get(k) in ("playback", "live", "live_paste")
-                               for k in ("tap", "toggle", "hold")):
+                               for k in ("tap", "toggle", "hold", "double_tap")):
             return False
         self._reap_live()
         if self._live is not None and self._live.stopping.is_set():
@@ -620,6 +680,8 @@ class _Daemon:
         if self._stop_event.is_set():
             return
         self._stop_event.set()
+        self._pending_tap.clear()
+        self._double_tap_consumed.clear()
         # A successful cancel transfers cleanup back to the owner. Running
         # futures observe the event and retain responsibility for their WAV.
         for job, future in self._jobs:
@@ -637,6 +699,8 @@ class _Daemon:
         self._finalizer.shutdown(wait=True)
         self._reap_processing()
         self._stt.shutdown(wait=True)
+        if self._engine:
+            self._engine.close()
         self._manual.shutdown(wait=True, cancel_futures=True)
         self._reap_processing()
         self._notices.shutdown(wait=True)
@@ -655,9 +719,13 @@ class _Daemon:
                 pass
             session.proc.wait()
             raise
+        if session.recognition:
+            session.recognition.end_input()
 
     def _cancel(self, session: _Recording) -> None:
         session.trace("stop reason=cancel")
+        if session.recognition:
+            session.recognition.cancel()
         try:
             self._stop_recorder(session)
         except Exception as exc:
@@ -689,7 +757,7 @@ class _Daemon:
         if action == "paste":
             self._manual.submit(self._paste, SEND_ENTER)
             return
-        if action in ("record", "record_send"):
+        if action in ("record", "record_send", "realtime_send"):
             # toggle/tap/hold share same start; autosend differs
             autosend = (action == "record_send")
             if self.view.recording:
@@ -697,7 +765,8 @@ class _Daemon:
                 if self.view.key == key and not self._stop_blocked():
                     self._finish_record(autosend=autosend)
                 return
-            if self._start_record(key=key, mode=mode, autosend=autosend):
+            options = {"realtime": True} if action == "realtime_send" else {}
+            if self._start_record(key=key, mode=mode, autosend=autosend, **options):
                 # tap AND toggle have no "release to stop" (tap: the release
                 # already fired the start; toggle: same gesture when toggle
                 # overrides tap), so a single press needs its own stop signal:
@@ -717,7 +786,7 @@ class _Daemon:
         """Auto-stop a tap/toggle-started recording once speech goes quiet.
 
         Shares the wake listener's timer and RMS threshold
-        but with its own pw-cat meter, independent of the wake word engine.
+        and uses the streaming recorder’s PCM when available.
         `gen` pins the watcher to ONE recording: a watcher left over from a
         previous cycle must never stop the next one.
         """
@@ -736,7 +805,9 @@ class _Daemon:
         if RECORD_TARGET:
             cmd += ["--target", RECORD_TARGET]
         try:
-            proc = _ns.open_stream(cmd)
+            session = getattr(self, "_session", None)
+            meter_queue = session.proc.meter if session and session.recognition else None
+            proc = None if meter_queue else _ns.open_stream(cmd)
         except (OSError, RuntimeError) as exc:
             _log(f"tap silence: pw-cat failed ({exc}) — auto-stop off")
             return
@@ -749,7 +820,13 @@ class _Daemon:
                 _log(f"tap silence: {exc} — auto-stop off")
                 return
             while active():
-                raw = _ns.read_frame(proc.stdout, int(RATE * CHANNELS * 2 * 0.08), active)
+                if meter_queue:
+                    try:
+                        raw = meter_queue.get(timeout=.2)
+                    except queue.Empty:
+                        continue
+                else:
+                    raw = _ns.read_frame(proc.stdout, int(RATE * CHANNELS * 2 * 0.08), active)
                 if not raw or not active():
                     break
                 now = time.monotonic()
@@ -764,7 +841,8 @@ class _Daemon:
                     self.requests.put(Stop(gen, "silence"))
                     break
         finally:
-            _ns.close_stream(proc)
+            if proc is not None:
+                _ns.close_stream(proc)
 
     def _debounced(self, code: int, now: float) -> bool:
         """True if this press follows the key's previous event too closely
@@ -795,21 +873,100 @@ class _Daemon:
             return True
         return False
 
-    def _on_key_press(self, code: int) -> None:
+    def _clear_pending_tap(self, code: int) -> None:
+        pending = getattr(self, "_pending_tap", None)
+        if pending is not None:
+            pending.pop(code, None)
+
+    def _arm_pending_tap(self, code: int, now: float, bind: dict) -> None:
+        """Defer the first tap until the double-tap window expires."""
+        window = float(bind.get("double_tap_window",
+                                _DOUBLE_TAP_WINDOW_DEFAULT))
+        self._pending_tap[code] = _PendingTap(
+            now + window, bind.copy(), self.view.generation, self.view.recording)
+
+    def _expire_pending_taps(self, now: float) -> None:
+        for code, pending in list(getattr(self, "_pending_tap", {}).items()):
+            # A delayed gesture cannot target a replacement binding or session.
+            if (pending.binding != self._binding_for(code)
+                    or pending.generation != self.view.generation
+                    or pending.recording != self.view.recording or self._stop_event.is_set()):
+                self._clear_pending_tap(code)
+                continue
+            if now < pending.deadline:
+                continue
+            self._clear_pending_tap(code)
+            bind = pending.binding
+            tap = bind.get("tap")
+            if not tap:
+                continue
+            try:
+                if tap == "paste" or not self.view.recording:
+                    self._do_action(tap, bind["key"], "tap")
+                elif (self.view.key == bind["key"] and self.view.mode == "tap"
+                      and not self._stop_blocked()):
+                    self._finish_record(generation=pending.generation)
+            except Exception as exc:
+                _log(f"deferred tap action error: {exc!r}")
+
+    def _expire_pending_holds(self, now: float, devices) -> None:
+        consumed = getattr(self, "_double_tap_consumed", ())
+        for code, deadline in list(self._pending_hold.items()):
+            if code not in self._key_down:
+                continue
+            if code in consumed:
+                continue
+            if now >= deadline and code not in self._hold_fired:
+                bind = self._binding_for(code)
+                if bind is None:
+                    continue
+                hold = bind.get("hold", "") or ""
+                if not hold:
+                    continue
+                if not _still_pressed(devices, code):
+                    # Leave the pending decision for the queued release.
+                    continue
+                # fire hold
+                self._hold_fired.add(code)
+                key = bind["key"]
+                # if not already recording, start hold recording
+                if not self.view.recording:
+                    try:
+                        self._do_action(hold, key, "hold")
+                    except Exception as exc:
+                        _log(f"hold action error: {exc!r}")
+
+    def _gesture_timeout(self, now: float, default: float) -> float:
+        pending = getattr(self, "_pending_tap", None)
+        deadlines = [t.deadline for t in (pending or {}).values()]
+        deadlines.extend(t for t in self._pending_hold.values() if t > now)
+        return max(0.0, min(default, min(deadlines) - now)) if deadlines else default
+
+    def _on_key_press(self, code: int, now: float | None = None) -> None:
         bind = self._binding_for(code)
         if bind is None:
             return
+        if now is None:
+            now = time.monotonic()
+        # A press at or after the deadline is the start of a new gesture:
+        # deliver the deferred single tap first.
+        self._expire_pending_taps(now)
         key = bind["key"]
         tap = bind.get("tap", "") or ""
         hold = bind.get("hold", "") or ""
         toggle = bind.get("toggle", "") or ""
+        double_tap = bind.get("double_tap", "") or ""
         # Consume the release too, so stopping cannot start a second recording.
         if ((key or "").lower() == "rightalt"
-                and any(action in ("record", "record_send") for action in (toggle or tap, hold))
+                and any(action in ("record", "record_send", "realtime_send")
+                        for action in (toggle or tap, hold, double_tap))
                 and self.view.wake_started is not None):
             generation = self.view.generation
             self._ignored_down.add(code)
             self._key_down.pop(code, None)
+            self._pending_hold.pop(code, None)
+            self._clear_pending_tap(code)
+            getattr(self, "_double_tap_consumed", set()).discard(code)
             self._finish_record(generation=generation, reason="wake_key")
             return
         thr = float(bind.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
@@ -834,25 +991,29 @@ class _Daemon:
             if not self.view.recording:
                 self._do_action(toggle, key, "toggle")
             return
-        # no toggle: handle hold+tap
-        if hold and tap:
-            # defer decision until release or threshold
-            self._key_down[code] = time.monotonic()
-            self._pending_hold[code] = time.monotonic() + thr
+        # second short press inside the window -> double tap, on press.
+        # It owns this press/release: neither tap nor hold may also run.
+        pending_taps = getattr(self, "_pending_tap", None)
+        if double_tap and pending_taps and code in pending_taps:
+            gesture = pending_taps.pop(code)
+            consumed = getattr(self, "_double_tap_consumed", None)
+            if consumed is None:
+                consumed = self._double_tap_consumed = set()
+            consumed.add(code)
+            self._pending_hold.pop(code, None)
+            # Same toggle lifecycle as a press on a `toggle` binding.
+            if self.view.recording and self.view.key == key and self.view.mode == "toggle":
+                if not self._stop_blocked():
+                    self._finish_record(generation=gesture.generation)
+            elif not self.view.recording:
+                self._do_action(double_tap, key, "toggle")
             return
-        if hold and not tap:
-            # only hold: wait for threshold then start; short press ignored (idempotent)
-            self._key_down[code] = time.monotonic()
-            self._pending_hold[code] = time.monotonic() + thr
-            return
-        if tap and not hold:
-            # only tap: defer to release (release starts or stops recording for record, or pastes for paste)
-            # idempotent with hold: hold+tap handled above, this is tap-only
-            self._key_down[code] = time.monotonic()
-            return
-        # fallback: nothing
+        if hold or tap or double_tap:
+            self._key_down[code] = now
+            if hold:
+                self._pending_hold[code] = now + thr
 
-    def _on_key_release(self, code: int) -> None:
+    def _on_key_release(self, code: int, now: float | None = None) -> None:
         bind = self._binding_for(code)
         if bind is None:
             return
@@ -860,6 +1021,14 @@ class _Daemon:
         tap = bind.get("tap", "") or ""
         hold = bind.get("hold", "") or ""
         toggle = bind.get("toggle", "") or ""
+        double_tap = bind.get("double_tap", "") or ""
+        consumed = getattr(self, "_double_tap_consumed", None)
+        if consumed and code in consumed:
+            consumed.discard(code)
+            self._key_down.pop(code, None)
+            self._pending_hold.pop(code, None)
+            self._hold_fired.discard(code)
+            return
         if toggle:
             tap = ""
         was_down = self._key_down.pop(code, None)
@@ -877,16 +1046,21 @@ class _Daemon:
             if was_down is not None:
                 self._do_action(toggle, key, "toggle")
             return
-        if hold and tap and pending is not None:
-            # short release -> tap, else would have fired hold
-            self._do_action(tap, key, "tap")
+        if was_down is None:
             return
-        if hold and not tap and pending is not None:
-            # only hold, short press ignored (or treat as hold if you want)
-            # idempotent: do nothing on short tap when only hold is set
+        if double_tap:
+            if now is None:
+                now = time.monotonic()
+            # A release can beat the next hold poll. Never paste or arm a
+            # double tap for a long press, or start recording after release.
+            if now < was_down + bind.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT):
+                self._arm_pending_tap(code, now, bind)
             return
-        if tap and not hold:
-            # only tap: release fires tap — tap as toggle (first release starts, second release stops)
+        if hold:
+            if tap and pending is not None:
+                self._do_action(tap, key, "tap")
+            return
+        if tap:
             if self.view.recording and self.view.key == key and self.view.mode == "tap":
                 if not self._stop_blocked():
                     self._finish_record()
@@ -915,29 +1089,9 @@ class _Daemon:
             now = time.monotonic()
             self._drain_requests()
             self._reap_live()
-            # hold threshold expiry
-            for code, deadline in list(self._pending_hold.items()):
-                if code not in self._key_down:
-                    continue
-                if now >= deadline and code not in self._hold_fired:
-                    bind = self._binding_for(code)
-                    if bind is None:
-                        continue
-                    hold = bind.get("hold", "") or ""
-                    if not hold:
-                        continue
-                    if not _still_pressed(devices, code):
-                        # Leave the pending decision for the queued release.
-                        continue
-                    # fire hold
-                    self._hold_fired.add(code)
-                    key = bind["key"]
-                    # if not already recording, start hold recording
-                    if not self.view.recording:
-                        try:
-                            self._do_action(hold, key, "hold")
-                        except Exception as exc:
-                            _log(f"hold action error: {exc!r}")
+            # hold threshold expiry and deferred single-tap deadlines
+            self._expire_pending_holds(now, devices)
+            self._expire_pending_taps(now)
             generation = self.view.generation
             if self.view.recording and now - self.view.started > MAX_HOLD:
                 try:
@@ -958,9 +1112,13 @@ class _Daemon:
             if not devices:
                 time.sleep(0.05)
                 continue
-            r, _, _ = select.select(devices, [], [], 0.05)
+            timeout = self._gesture_timeout(time.monotonic(), 0.05)
+            r, _, _ = select.select(devices, [], [], timeout)
             for dev in r:
                 try:
+                    # evdev defaults to realtime. Map queued events onto the
+                    # deadline clock so one batch cannot collapse two taps.
+                    offset = time.monotonic() - time.time()
                     for event in dev.read():
                         if event.type != evdev.ecodes.EV_KEY:
                             continue
@@ -980,11 +1138,17 @@ class _Daemon:
                                 if self._debounced(code, event.timestamp()):
                                     continue
                                 self._key_down.setdefault(code, now)
-                                self._on_key_press(code)
+                                if self._code_to_bind.get(code, {}).get("double_tap"):
+                                    self._on_key_press(code, event.timestamp() + offset)
+                                else:
+                                    self._on_key_press(code)
                             elif event.value == 0:
                                 if not self._note_release(code, event.timestamp()):
                                     continue
-                                self._on_key_release(code)
+                                if self._code_to_bind.get(code, {}).get("double_tap"):
+                                    self._on_key_release(code, event.timestamp() + offset)
+                                else:
+                                    self._on_key_release(code)
                         except Exception as exc:  # one bad event must not kill the daemon
                             _log(f"key handler error: {exc!r}")
                 except (OSError, ValueError):

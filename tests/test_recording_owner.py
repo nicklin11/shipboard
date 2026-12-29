@@ -21,7 +21,7 @@ class RecordingOwner(unittest.TestCase):
         self.clock = Mock(monotonic=Mock(return_value=10.), time=Mock(return_value=100.))
         self.enterContext(patch.multiple(
             sb, LOCK_PATH=self.root / "lock", KEEP_AUDIO_DIR=None,
-            KEY_BINDINGS=[], TAP_STOP_SILENCE=0, STOP_GUARD=0, MIN_RECORDING=.5,
+            KEY_BINDINGS=[], TINYASR_DIR="", TAP_STOP_SILENCE=0, STOP_GUARD=0, MIN_RECORDING=.5,
             time=self.clock, _log=Mock(), _notify=Mock(), _write_state=Mock(),
             start_recording=Mock(side_effect=self.record), stop_recording=Mock(),
             send_keys=Mock(), BOTH_SEND_ENTER=False, SEND_ENTER=True,
@@ -226,7 +226,7 @@ class RecordingOwner(unittest.TestCase):
         with (patch.object(ns, "open_stream", return_value=chain),
               patch.object(audio.wave, "open", side_effect=OSError),
               self.assertRaises(OSError)):
-            audio._NsRecorder(self.root / "sample.wav")
+            audio._PcmRecorder(self.root / "sample.wav")
         chain.terminate.assert_called_once()
         chain.wait.assert_called_once()
         chain.stdout.close.assert_called_once()

@@ -19,13 +19,9 @@ stop_guard = 0.6      # seconds; tap/toggle recordings can't be key-stopped befo
 record_rate = 16000    # sample rate for pw-record and the wake listener
 record_channels = 1    # channels for pw-record and the wake listener
 
-# Keys the daemon listens on (evdev names, see linux/input-event-codes.h:
-# pause, scrolllock, insert, home, f13, ...). Defaults: Pause/ScrollLock.
-# An empty string ("") disables a trigger entirely (wake words still work).
-key_record = "pause"
-key_send = "scrolllock"
-# key_record_send = "insert"   # optional: single key for record + paste + Enter
-key_record_mode = "hold"        # hold: record while held | toggle: press to start/stop
+# Key bindings are configured with [[key_bind]] tables at the END of this file
+# (TOML bare keys after an array table would be swallowed by it). See the
+# example binding there.
 
 # Send mode (Scroll Lock / both keys)
 paste_combo = "ctrl+shift+v"   # injected as a modifier combo (layout-proof)
@@ -78,3 +74,17 @@ normalize = true
 # clipboard_backend = "auto"      # auto | wl-copy | xclip | pbcopy | clip
 # record_backend = "auto"         # auto | pw-record | ffmpeg
 # input_device_glob = ""          # evdev device glob, e.g. /dev/input/event*
+
+# Key bindings (evdev names, see linux/input-event-codes.h: pause, scrolllock,
+# insert, home, f13, rightalt, ...). Each key maps to tap / hold / toggle /
+# double_tap actions: "" (off), "record", "record_send", "paste", "live",
+# "live_paste", "playback". 1-3 bindings, no overlapping keys.
+# Example: Right Alt — tap pastes, hold records until release, double-tap
+# toggles recording (press-start / press-stop, no autosend).
+[[key_bind]]
+key = "rightalt"
+tap = "paste"
+hold = "record"
+double_tap = "record"
+double_tap_window = 0.2   # seconds; second press must start before this expires
+hold_threshold = 0.25     # seconds; hold delay

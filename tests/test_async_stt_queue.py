@@ -22,7 +22,7 @@ def daemon(tmp_path, monkeypatch):
         return Mock()
 
     for name, value in dict(
-        LOCK_PATH=tmp_path / "lock", STT_QUEUE_MAX=3, KEY_BINDINGS=[],
+        LOCK_PATH=tmp_path / "lock", STT_QUEUE_MAX=3, KEY_BINDINGS=[], TINYASR_DIR="",
         KEEP_AUDIO_DIR=None, MIN_RECORDING=0, TAP_STOP_SILENCE=0,
         start_recording=Mock(side_effect=record), record_wav=record,
         stop_recording=Mock(), send_keys=Mock(), _notify=Mock(), _log=Mock(),
@@ -325,3 +325,44 @@ def test_failed_handoff_releases_slot_and_saves_audio(daemon, monkeypatch, stage
     capture(daemon, "B")
     assert complete(daemon) == "copied"
     stt.copy_to_clipboard.assert_called_once_with("B")
+
+
+def test_realtime_excludes_pending_delivery_and_manual_paste(daemon, monkeypatch):
+    d = daemon
+    started, resume = block(stt.transcribe)
+    try:
+        capture(d)
+        assert started.wait(3)
+        d._engine = Mock()
+        assert not d._start_record(realtime=True)
+    finally:
+        resume.set()
+    assert complete(d) == "copied"
+
+    output = Mock()
+    worker = Mock()
+    worker.finish.return_value = "final"
+    factory = Mock(return_value=worker)
+    monkeypatch.setattr(sb, "Recognition", factory)
+    monkeypatch.setattr(sb, "Output", Mock(return_value=output))
+    proc = Mock(error=None)
+    proc.poll.return_value = 0
+
+    def record(wav, recognition):
+        wav.write_bytes(b"sample")
+        return proc
+
+    monkeypatch.setattr(sb, "start_recording", record)
+    d.requests.put(sb.WakeStart(d.view.generation, False, realtime=True))
+    d._drain_requests()
+    preview = factory.call_args.args[1]
+    preview("draft")
+    d._paste(False)
+    sb.send_keys.assert_not_called()
+    d._finish_record()
+    preview("late")
+    assert complete(d) == "sent"
+    output.submit.assert_called_once_with("draft")
+    output.finish.assert_called_once_with("final", False)
+    worker.end_input.assert_called_once()
+    stt.copy_to_clipboard.assert_called_once_with("A")

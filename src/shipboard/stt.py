@@ -275,6 +275,10 @@ def transcribe_text(wav: Path, *, language: str | None = None) -> str:
         text = transcribe(wav, language=language) if language else transcribe(wav)
     except Exception as exc:
         raise RuntimeError(f"STT error: {exc}") from exc
+    return prepare_transcript(text)
+
+
+def prepare_transcript(text: str) -> str:
     text = normalize_text(_strip_credits(text))
     if not text:
         raise RuntimeError("Nothing recognized")

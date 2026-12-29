@@ -30,6 +30,7 @@ class CaptureView:
 class WakeStart:
     generation: int
     autosend: bool
+    realtime: bool = False
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,8 @@ A whisper.cpp server that **sleeps when idle** (frees ~1.5 GiB of VRAM) and
 daemon that turns trigger keys (and optional wake words) into dictation:
 record → whisper → clipboard → paste → Enter.
 
+[TinyASR microphone streaming](contrib/tinyasr/README.md) is available for manual validation as the planned primary dictation path.
+
 Everything runs locally — no cloud, no audio leaves your machine.
 
 ```
@@ -82,7 +84,30 @@ access or the optional system unit `whisper-guard-unload.service` for
 `whisper-local`. Stopping an already stopped container succeeds.
 
 
+## Real-time microphone dictation
+
+With [TinyASR](contrib/tinyasr/README.md) configured, add
+`wakeword_realtime = "real time"` alongside your other wake phrases or bind
+`realtime_send` to a tap, hold or toggle. Enable wake detection for voice use.
+Use a distinctive phrase to avoid unintended sends. Settings are available in
+`shipboard setup`. Restart after editing TOML.
+
+Repeated drafts paste matching prefixes into the focused window, holding back
+two to six words for corrections. At stop the remaining text is pasted once,
+`both_send_enter` controls submission, and the full result goes to the clipboard.
+Keep the same field focused and avoid typing or switching panes. On Niri a
+detected window change suppresses further injection. Other desktops follow focus.
+If a final revision conflicts with inserted text or injection fails, review the draft
+and replace it from the clipboard. Shipboard never erases earlier input.
+
 ## Live playback transcription
+
+Select `live_engine = "tinyasr"` in TOML for both playback hotkeys and
+`shipboard live`, or use `shipboard live --engine tinyasr --language ru`.
+TinyASR uses your local `tinyasr_dir` and supports ru, en and uk. With
+`live_language = "auto"` it uses `tinyasr_language`. The default engine
+is Nemotron. Use `--engine nemotron --language auto` for language detection.
+The download instructions below apply to Nemotron.
 
 Run `shipboard live` to transcribe what is playing through the current PipeWire
 output. Words appear as you listen. The clipboard holds the session so far,
@@ -195,20 +220,55 @@ key = "pause"            # evdev name, with or without the KEY_ prefix
 tap = "record"           # short press  ("" = nothing)
 hold = "record_send"     # held >= hold_threshold  ("" = nothing)
 toggle = ""              # press-start / press-stop (overrides tap)
+double_tap = ""          # second press within double_tap_window ("" = off)
+double_tap_window = 0.2  # seconds, measured from the first release
 hold_threshold = 0.25    # seconds
 ```
 
 | Field | Meaning |
 |---|---|
 | `key` | evdev key name: `pause`, `scrolllock`, `f13`, `rightalt`, … (`""` disables the binding) |
-| `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` |
+| `tap` | action on a short press: `record` / `record_send` / `paste` / `live` / `live_paste` / `realtime_send` |
 | `hold` | action when held past `hold_threshold` |
 | `toggle` | action toggled by presses (overrides `tap` when set) |
+| `double_tap` | action on the second press; runs through the `toggle` lifecycle (`""` disables it) |
+| `double_tap_window` | double-tap recognition window, seconds (default `0.2`) |
 | `hold_threshold` | tap vs hold boundary, seconds |
 
 Actions: `record` → transcribe → clipboard; `record_send` → transcribe →
 clipboard → paste (+Enter per the flags below); `paste` → paste current
 clipboard (+Enter per `send_enter`).
+
+**Right Alt example: tap pastes, hold records until release, double-tap
+toggles recording.**
+
+```toml
+[[key_bind]]
+key = "rightalt"
+tap = "paste"
+hold = "record"
+double_tap = "record"
+double_tap_window = 0.2
+hold_threshold = 0.25
+```
+
+The window must be greater than zero and at most 5 seconds. The usual
+`key_debounce` still filters rapid presses (default 50 ms), so use a longer
+window. The first press must be shorter than `hold_threshold` even if no
+hold action is set. The normal recording stop guard still applies.
+
+With `double_tap` set, the first short tap is deferred only for
+`double_tap_window` seconds after its release so the second press can be
+recognized. A second press before the window expires commits the double tap
+immediately; the double-tap action runs with the same press-start/press-stop
+(`toggle`) semantics as `toggle`, so `double_tap = "record"` starts recording
+on the first double tap and stops it on the next without autosend. A recognized
+double tap suppresses both the single-tap and hold actions for that gesture,
+including when the second press is held. A press at or after the deadline is a
+new gesture: the single tap runs first and the later press behaves normally
+(so tap-then-hold outside the window performs tap, then hold). Bindings
+without `double_tap` keep immediate single-tap behavior. `toggle` and
+`double_tap` cannot be combined on one binding.
 
 **Playback hotkeys** use the streaming model for `live` and `live_paste`.
 Set `toggle = "playback"` to record the output until the second press and
@@ -326,13 +386,16 @@ if enabled. Confirm one completion per session and no injected keys.
 
 ```bash
 shipboard --log                    # foreground, print and save
-shipboard restart --log            # restart detached with file logging
+shipboard restart                  # detached, with file logging by default
+shipboard start --no-log           # disable file logging for this run
 shipboard logs                     # show the last 50 lines
 shipboard logs -f                  # keep following, Ctrl+C exits the viewer
 ```
 
 Choose one launch command. Restarting interrupts an active recording.
-Logging is opt-in for each launch. The default file is
+Detached `start`, `daemon` and `restart` log by default. Use `--no-log` on
+each launch to opt out. Foreground runs require `--log` to save a file.
+Check `shipboard status` for the active path. The default file is
 `~/.local/state/shipboard/daemon.log` next to the state file.
 Pass a custom path with `shipboard start --log ~/voice.log` and read it
 with `shipboard logs -f ~/voice.log`. The `daemon` alias also accepts
@@ -495,6 +558,10 @@ before starting the next request. Automatic paste targets the window focused
   includes the active job and waiting jobs. A recording being finalized
   still occupies the capture slot. Playback hotkeys ignore presses buffered
   during playback transcription. Microphone capture can continue.
+- Real-time dictation needs exclusive clipboard access through its final
+  paste. If a previous job is still delivering, wait for it to finish and
+  start dictation again. Other recordings and manual paste are refused
+  while a real-time draft is active.
 - Key and wake paste and `shipboard --send` explicitly paste the **current
   clipboard**. They can run during recognition, even if the clipboard still
   contains an earlier result. They wait for an ongoing clipboard transaction.

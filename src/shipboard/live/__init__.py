@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from functools import partial
 
 from ..actions import copy_to_clipboard, send_keys
-from ..config import DRY_RUN, LOCK_PATH, PASTE_COMBO
+from ..config import DRY_RUN, LIVE_ENGINE, LIVE_LANGUAGE, LOCK_PATH, PASTE_COMBO
 from ..locks import open_lock
 from . import model, playback
 
@@ -94,14 +94,15 @@ def live_main(argv: list[str]) -> int:
     )
     parser.add_argument("--list-sinks", action="store_true", help="list playback outputs and exit")
     parser.add_argument("--sink", help="output name from --list-sinks (default: current output)")
-    parser.add_argument("--language", default="auto", help="language code, e.g. en, ru (default: auto)")
+    parser.add_argument("--language", default=LIVE_LANGUAGE, help="override playback language")
+    parser.add_argument("--engine", choices=("nemotron", "tinyasr"), default=LIVE_ENGINE)
     destination = parser.add_mutually_exclusive_group()
     destination.add_argument("--no-copy", action="store_true", help="terminal output only")
     destination.add_argument("--paste", action="store_true",
                              help="paste each completed phrase into the focused window without Enter")
     destination.add_argument("--herdr", metavar="PANE_ID",
                              help="append completed phrases directly to a Herdr pane without Enter")
-    parser.add_argument("--download", action="store_true", help="cache the model and exit")
+    parser.add_argument("--download", action="store_true", help="cache Nemotron and exit")
     args = parser.parse_args(argv)
     try:
         if args.download:
@@ -126,7 +127,7 @@ def live_main(argv: list[str]) -> int:
             check_paste_combo()
             deliver = _paste
 
-        recognizer = model.load_recognizer()
+        recognizer = model.load_recognizer() if args.engine == "nemotron" else None
         transcript = Transcript(copy=not args.no_copy and deliver is None, deliver=deliver)
         with open_lock(LOCK_PATH) if transcript.copy or args.paste else nullcontext() as lock:
             if lock:
@@ -141,8 +142,8 @@ def live_main(argv: list[str]) -> int:
                     print(f"Dry run, input disabled for {target}", file=sys.stderr)
                 else:
                     print(f"Appending completed phrases to {target} without Enter", file=sys.stderr)
-            playback.capture(outputs[name], lambda audio: model.transcribe(
-                audio, recognizer, args.language, transcript.update,
+            playback.capture(outputs[name], lambda audio: model.stream_audio(
+                audio, args.language, transcript.update, args.engine, recognizer,
             ))
         return 0
     except KeyboardInterrupt:

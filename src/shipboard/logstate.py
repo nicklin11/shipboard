@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,8 +16,8 @@ from .locks import open_lock
 from .config import (DAEMON_LOCK_PATH, DEFAULT_CONFIG_PATH, KEY_BINDINGS,
                      MAX_HOLD, MIN_RECORDING, NORMALIZE, PASTE_COMBO,
                      RECORD_TARGET, SEND_ENTER, WAKEWORD_ENABLED,
-                     WAKEWORD_KEYWORDS, WHISPER_URL,
-                     _HOLD_THRESHOLD_DEFAULT)
+                     WAKEWORD_KEYWORDS, WHISPER_URL, TINYASR_DIR, TINYASR_LANG,
+                     _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_label
 
 STATE_PATH = Path(
@@ -44,7 +45,8 @@ def _write_state(**fields: object) -> None:
         if fields.get("state") == "running":
             _snapshot.clear()
             _last_sample.clear()
-            _snapshot.update(listener="starting" if WAKEWORD_ENABLED else "disabled",
+            _snapshot.update(log_path=getattr(sys.stdout, "shipboard_log_path", None),
+                             listener="starting" if WAKEWORD_ENABLED else "disabled",
                              source=RECORD_TARGET or "default", maximum=MAX_HOLD,
                              capture="idle", processing_active=0, queue_depth=0, queued_jobs=0)
         if "state" in fields:
@@ -134,8 +136,11 @@ def _status_main(verbose=False) -> int:
     st = _current_state(running)
     now = time.monotonic()
     print(f"daemon:    {'running' if running else 'stopped'}")
+    if running:
+        print(f"file log:  {st.get('log_path', 'unknown') or 'disabled'}")
     print(f"config:    {DEFAULT_CONFIG_PATH}")
-    print(f"stt:       {WHISPER_URL}")
+    mic = f"TinyASR ({TINYASR_LANG}, CPU)" if TINYASR_DIR else WHISPER_URL
+    print(f"stt:       {mic}")
     if KEY_BINDINGS:
         hdr = "keys:"
         for b in KEY_BINDINGS:
@@ -143,6 +148,9 @@ def _status_main(verbose=False) -> int:
             thr = b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT)
             parts = []
             if b.get("toggle"): parts.append(f"toggle={b['toggle']}")
+            if b.get("double_tap"):
+                win = b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+                parts.append(f"double_tap={b['double_tap']}@{float(win):g}s")
             if b.get("hold"): parts.append(f"hold={b['hold']}@{thr:g}s")
             if b.get("tap"): parts.append(f"tap={b['tap']}")
             print(f"{hdr:<11} {k:<14} {' | '.join(parts) if parts else '(off)'}")
