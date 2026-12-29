@@ -38,7 +38,7 @@ _SHERPA_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
                ".tar.bz2")
 
 
-def _parse_keywords(spec: str) -> list[tuple[str, str]]:
+def _parse_keywords(spec: str, default_action: str = WAKEWORD_ACTION) -> list[tuple[str, str]]:
     """'alter capture:record, alter send:record_send' -> [(phrase, action)]."""
     out: list[tuple[str, str]] = []
     for part in spec.split(","):
@@ -49,7 +49,7 @@ def _parse_keywords(spec: str) -> list[tuple[str, str]]:
             phrase, action = part.rsplit(":", 1)
             out.append((phrase.strip(), action.strip()))
         else:
-            out.append((part, WAKEWORD_ACTION))
+            out.append((part, default_action))
     return out
 
 

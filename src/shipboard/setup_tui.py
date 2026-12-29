@@ -26,8 +26,8 @@ from .config import (DEFAULT_CONFIG_PATH, DEFAULT_CONFIG_TEXT, MAX_HOLD,
                      MIN_RECORDING, NORMALIZE, PASTE_COMBO, SEND_ENTER,
                      WHISPER_URL, _CFG, _FIELD_CHOICES, _SETUP_FIELDS,
                      _SETUP_SECTIONS, SECTION_ADVANCED, SECTION_RECORDING,
-                     _field_defaults, _fmt_value, _parse_value,
-                     _save_config_file, _setup_prefill,
+                     _fmt_value, _parse_value,
+                     _save_config_file, _SetupValues,
                      _DOUBLE_TAP_WINDOW_DEFAULT, _HOLD_THRESHOLD_DEFAULT)
 from .keys import _key_code, _key_label
 from .logstate import _daemon_running
@@ -350,9 +350,7 @@ def _cli_edit_field(values: dict, field: tuple) -> str:
 
 def _setup_main() -> int:
     """Numbered CLI menu mirroring the TUI tree: section number -> field number."""
-    values = _field_defaults()
-    values.update(_CFG)
-    _setup_prefill(values)
+    values = _SetupValues(_CFG)
     stt_cache: list = []  # one startup probe; [t] refreshes (short timeout: never block the first render)
 
     def _stt_line() -> str:
@@ -482,9 +480,7 @@ def _tui_main() -> int:
         print("curses unavailable, use: shipboard setup", file=sys.stderr)
         return 1
 
-    values = _field_defaults()
-    values.update(_CFG)
-    _setup_prefill(values)
+    values = _SetupValues(_CFG)
 
     def _prompt_line(stdscr_, prompt, default=""):
         h_, w_ = stdscr_.getmaxyx()

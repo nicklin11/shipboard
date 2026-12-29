@@ -304,13 +304,14 @@ def _compose_keywords(cfg: dict) -> str | None:
     return ", ".join(out)
 
 
+_DEFAULT_KEYWORDS = "alter capture:record, alter send:record_send"
 _env_kw = os.environ.get("SHIPBOARD_WAKEWORD_KEYWORDS")
 if _env_kw:
     WAKEWORD_KEYWORDS = _env_kw
 else:
     WAKEWORD_KEYWORDS = _compose_keywords(_CFG) or _cfg(
         "wakeword_keywords", "SHIPBOARD_WAKEWORD_KEYWORDS",
-        "alter capture:record, alter send:record_send")
+        _DEFAULT_KEYWORDS)
 WAKEWORD_DEBUG = _cfg("wakeword_debug", "SHIPBOARD_WAKEWORD_DEBUG",
                       False, _as_bool)
 DRY_RUN = _cfg("dry_run", "SHIPBOARD_DRY_RUN", False, _as_bool)
@@ -598,51 +599,37 @@ def _save_config_file(values: dict) -> None:
         "# Precedence: defaults < this file < environment variables.",
         "",
     ]
-    for key, _label, conv, _section, _desc, _fmt in _SETUP_FIELDS:
-        v = values[key]
-        if conv is str:
-            lines.append(f"{key} = {_toml_str(v)}")
-        elif conv is bool:
-            lines.append(f"{key} = {'true' if v else 'false'}")
-        else:
-            lines.append(f"{key} = {v}")
-    composed = _compose_keywords(values)
-    if composed:
-        lines.append(f"wakeword_keywords = {_toml_str(composed)}")
-    # emit key_bind tables LAST so bare keys are not swallowed (TOML: bare keys after [[array]] belong to that table)
-    binds = values.get("_key_binds")
+    if isinstance(values, _SetupValues):
+        data = values.file_data()
+    else:
+        data = {field[0]: values[field[0]] for field in _SETUP_FIELDS}
+        data["wakeword_keywords"] = _compose_keywords(values) or ""
+        data["key_bind"] = _compact_binds(values.get("_key_binds", []))
+
+    # Array tables must follow every top-level assignment.
+    binds = data.get("key_bind")
+    if isinstance(binds, list) and binds:
+        del data["key_bind"]
+    for key, value in data.items():
+        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     if isinstance(binds, list) and binds:
         for b in binds:
             lines.append("")
             lines.append("[[key_bind]]")
-            lines.append(f"key = {_toml_str(b.get('key', ''))}")
-            if b.get("tap"): lines.append(f"tap = {_toml_str(b['tap'])}")
-            if b.get("hold"): lines.append(f"hold = {_toml_str(b['hold'])}")
-            if b.get("toggle"): lines.append(f"toggle = {_toml_str(b['toggle'])}")
-            if b.get("double_tap"): lines.append(f"double_tap = {_toml_str(b['double_tap'])}")
-            try:
-                thr = float(b.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
-                if thr != _HOLD_THRESHOLD_DEFAULT:
-                    lines.append(f"hold_threshold = {thr:g}")
-            except Exception:
-                pass
-            try:
-                win = float(b.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT))
-                if win != _DOUBLE_TAP_WINDOW_DEFAULT:
-                    lines.append(f"double_tap_window = {win!r}")
-            except Exception:
-                pass
+            for key, value in b.items():
+                lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     lines.append("")
     text = "\n".join(lines)
     # Round-trip check BEFORE touching the real file: a bug here must raise,
     # not leave the user with a config that parses as empty on next start.
     import tomllib
-    tomllib.loads(text)
+    parsed = tomllib.loads(text)
     DEFAULT_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if DEFAULT_CONFIG_PATH.is_file():
         try:
             with open(DEFAULT_CONFIG_PATH, "rb") as fh:
-                tomllib.load(fh)
+                if tomllib.load(fh) == parsed:
+                    return
         except tomllib.TOMLDecodeError:
             # Existing file is already broken (we loaded it as empty):
             # keep a copy instead of silently destroying the user's settings.
@@ -655,16 +642,102 @@ def _save_config_file(values: dict) -> None:
     os.replace(tmp, DEFAULT_CONFIG_PATH)
 
 
-def _setup_prefill(values: dict) -> None:
-    """Old configs only have wakeword_keywords; show the first live phrase
-    per action in the new per-action word fields."""
-    from .wake import _parse_keywords  # deferred: config must not import wake at module level (cycle)
-    for key, action in _WAKE_WORD_ACTIONS:
-        if key not in _CFG:
-            for phrase, act in _parse_keywords(WAKEWORD_KEYWORDS):
-                if act == action:
-                    values[key] = phrase
-                    break
-    # populate key binds for setup editor
-    if "_key_binds" not in values:
-        values["_key_binds"] = [dict(b) for b in KEY_BINDINGS]
+def _toml_key(key):
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else _toml_str(key)
+
+
+def _toml_value(value):
+    """Render parsed TOML values, including settings outside the setup menu."""
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_toml_value, value)) + "]"
+    if isinstance(value, dict):
+        items = (f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items())
+        return "{ " + ", ".join(items) + " }"
+    return value.isoformat()  # TOML date, time or datetime
+
+
+def _compact_binds(binds):
+    defaults = {"hold_threshold": _HOLD_THRESHOLD_DEFAULT,
+                "double_tap_window": _DOUBLE_TAP_WINDOW_DEFAULT}
+    return [{k: v for k, v in bind.items() if v != defaults.get(k, "")}
+            for bind in binds]
+
+
+_INHERITED = {"scroll_send_enter": "send_enter", "both_send_enter": "send_enter",
+              "tap_stop_silence": "wakeword_stop_silence"}
+
+
+def _setup_prefill(values: dict, cfg=None) -> None:
+    if cfg is None:
+        cfg = _CFG
+    for key, parent in _INHERITED.items():
+        if key not in cfg:
+            values[key] = values[parent]
+    if not _compose_keywords(cfg):
+        from .wake import _parse_keywords
+        pairs = _parse_keywords(cfg.get("wakeword_keywords", _DEFAULT_KEYWORDS),
+                                values["wakeword_action"])
+        for key, action in _WAKE_WORD_ACTIONS:
+            values[key] = ", ".join(p for p, a in pairs if a == action)
+    else:
+        for key, _ in _WAKE_WORD_ACTIONS:
+            values[key] = cfg.get(key, "")
+    values["_key_binds"] = _parse_key_bindings(cfg)
+
+
+class _SetupValues(dict):
+    """Keep display defaults separate from explicit file settings and edits."""
+
+    def __init__(self, cfg):
+        self.source = cfg
+        values = _field_defaults()
+        values.update(cfg)
+        _setup_prefill(values, cfg)
+        self.original_binds = [dict(b) for b in values["_key_binds"]]
+        super().__init__(values)
+        self.edited = set()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.edited.add(key)
+        for child, parent in _INHERITED.items():
+            if parent == key and child not in self.source and child not in self.edited:
+                super().__setitem__(child, value)
+
+    def file_data(self):
+        data = dict(self.source)
+        for key, *_ in _SETUP_FIELDS:
+            if key in self.edited:
+                data[key] = self[key]
+        changed = {k: a for k, a in _WAKE_WORD_ACTIONS if k in self.edited}
+        if changed and "wakeword_keywords" in self.source and not _compose_keywords(self.source):
+            # Legacy lists can contain actions the four menu fields cannot express.
+            # Keep their original tokens, including implicit actions and order.
+            from .wake import _parse_keywords
+            kept = []
+            for token in self.source["wakeword_keywords"].split(","):
+                pairs = _parse_keywords(token, self["wakeword_action"])
+                if pairs and pairs[0][1] not in changed.values():
+                    kept.append(token.strip())
+            for key in changed:
+                data.pop(key, None)
+            added = _compose_keywords({key: self[key] for key in changed})
+            if added:
+                kept.append(added)
+            data["wakeword_keywords"] = ", ".join(kept)
+        elif changed:
+            for key, _ in _WAKE_WORD_ACTIONS:
+                data[key] = self[key]
+            data["wakeword_keywords"] = _compose_keywords(self) or ""
+        if self["_key_binds"] != self.original_binds:
+            for alias in ("key_bind", "key_binding", "key_bindings"):
+                data.pop(alias, None)
+            if self["_key_binds"]:
+                data["key_bind"] = _compact_binds(self["_key_binds"])
+        return data
