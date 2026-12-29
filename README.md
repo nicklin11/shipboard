@@ -28,7 +28,19 @@ Everything runs locally — no cloud, no audio leaves your machine.
 
 ## Privacy
 
-The daemon sends transcripts to the clipboard. The `live` command also shows text in the terminal. Notifications show a character count by default. Set `show_transcript = true` (setup → STT / whisper) for a 100-character notification preview. Runtime state and session traces omit transcript previews.
+The default local setup keeps audio and transcripts on your machine: Shipboard
+records locally, sends audio to your configured local Whisper endpoint, and
+puts transcripts on the local clipboard. The `live` command also shows text in
+the terminal. Notifications show a character count by default. Set
+`show_transcript = true` (setup → STT / whisper) for a 100-character
+notification preview. Runtime state and session traces omit transcript previews.
+
+**Remote exception:** if you expose the wake proxy on a Tailscale/non-local
+address (`backend up --host <tailnet-ip>` or an auto-detected tailnet IP),
+audio is sent over that network to the host running Whisper and transcripts
+return over the same path. The proxy has no app authentication, so use this
+only on a trusted tailnet/private network and keep local-only `127.0.0.1`
+for the default quick start.
 
 ## How the pieces fit
 
@@ -48,22 +60,58 @@ absolute installed paths and points compose at the packaged file.
 
 ## Requirements
 
-- Linux with Docker and a GPU supported by whisper.cpp's Vulkan build
-  (AMD/Intel/NVIDIA; the compose file exposes `/dev/dri/renderD128`)
-- PipeWire (`pw-cat`/`pw-record`), `wl-clipboard`, `python-evdev`
-- systemd user session (for the proxy/idle-stop units)
+- Linux, **Python >= 3.11**, and `pipx` (or `pip`) on `PATH` (`pipx ensurepath`).
+- Build prerequisites for `evdev` when no compatible wheel is available (for
+  example on CPython 3.14 Linux x86_64): a C compiler and Python headers
+  (`build-essential`/`gcc` + `python3-dev` on Debian/Ubuntu,
+  `base-devel` + `python` on Arch). The source build works once those are installed.
+- PipeWire tools (`pw-cat` / `pw-record`), `wl-clipboard`, and a `systemd --user`
+  session for the daemon/proxy/idle-stop units.
+- Trigger access and injection permissions: install the key relay
+  (`sudo contrib/key-relay/install.sh --keys ...`, see
+  [key relay](contrib/key-relay/README.md)) or, less safely, add the user to
+  `input`. Injection uses the configured backend (uinput/wtype/pynput) and
+  needs its normal desktop permissions.
+- For the packaged Whisper backend: Docker Compose and a GPU supported by
+  whisper.cpp's Vulkan build (AMD/Intel/NVIDIA). The compose file exposes
+  `/dev/dri/renderD128`; the first start performs a cold model download into
+  the Docker volume. Use `--no-config` / a separate config if you do not want
+  local backend URLs written.
 
 ## Quick start
 
-```bash
-pipx install shipboard          # or: pip install shipboard
+Use a reviewed checkout (commit or tag) or a wheel built from it. Do not assume
+the `shipboard` name on a package index points to this release. You can export
+a reviewed commit with `git archive` and build the wheel from that source.
 
-shipboard backend up            # container + volume + proxy unit + whisper_url
-                                # (first run downloads the model into the volume)
+```bash
+# From a reviewed checkout (has contrib/key-relay and contrib/tinyasr):
+git clone https://github.com/nicklin11/shipboard.git
+cd shipboard
+git checkout <reviewed-commit-or-tag>   # e.g. a reviewed release commit; keep existing tag v0.1.0 unchanged
+
+python -m pip install --upgrade build
+python -m build --wheel
+pipx install ./dist/shipboard-*.whl     # or: pip install ./dist/shipboard-*.whl
+
+# Local-only backend (no Tailscale exposure, no app authentication):
+shipboard backend up --host 127.0.0.1
 
 shipboard setup                 # keys / STT / wake words (TUI, or --cli)
 systemctl --user enable --now shipboard
 ```
+
+`backend up --host 127.0.0.1` keeps the wake proxy local. Without `--host`,
+`backend up` prefers a Tailscale IP when available (see Remote use below); only
+use that on a trusted tailnet because the proxy has no app authentication.
+
+To obtain optional components from the same reviewed checkout:
+- **Key relay** (preferred trigger permissions): `sudo contrib/key-relay/install.sh --keys rightalt`
+  (see [key relay](contrib/key-relay/README.md)).
+- **TinyASR** (optional real-time dictation): follow [contrib/tinyasr/README.md](contrib/tinyasr/README.md)
+  and point `tinyasr_dir` at the built checkout.
+
+For source development in that checkout, `pip install -e .` works with the same commands.
 
 `backend up` is idempotent: it creates the external volume if missing, starts
 the container, waits on the healthcheck, installs and enables the proxy and
@@ -82,6 +130,49 @@ Stopping Whisper can interrupt an active transcription. The next request wakes
 it again on setups with on-demand wake enabled. Both commands require Docker
 access or the optional system unit `whisper-guard-unload.service` for
 `whisper-local`. Stopping an already stopped container succeeds.
+
+## Upgrade
+
+Upgrade while idle (no active recording/transcription). Before changing files:
+
+1. Back up `~/.config/shipboard/shipboard.toml` (and any systemd drop-ins you
+   rely on).
+2. Stop the old version with its original supervisor before replacing it:
+   `shipboard stop`, or `systemctl --user stop shipboard` if you use the
+   service. Issue #36 changed lock paths, so do not run old and new daemons at
+   once.
+3. Inspect explicit locks/state in `~/.local/state/shipboard/` and remove only
+   stale locks after confirming no Shipboard process is running.
+4. Inspect config before restart: proxy URLs (old examples used port `10300`;
+   current default is `10301`), key bindings, and all Enter/wake settings
+   (issue #81). Keep local-only setups on `127.0.0.1` unless you intentionally
+   use a trusted remote proxy.
+
+Install the new reviewed artifact, then refresh rendered units:
+
+```bash
+pipx install --force ./dist/shipboard-<new-version>-py3-none-any.whl
+shipboard backend up --host 127.0.0.1   # or your explicit trusted host; rewrites proxy units
+systemctl --user daemon-reload
+systemctl --user restart shipboard       # or: shipboard restart
+```
+
+After upgrade, run one matching daemon/CLI version and verify:
+
+```bash
+shipboard doctor
+shipboard status -v
+```
+
+Do a manual copy-only check in a scratch field (no auto Enter): one short
+dictation should transcribe, copy the transcript, and inject no keys. Test on a
+clean desktop before sign-off.
+
+**Rollback:** stop the new version, reinstall the previous reviewed package or
+wheel (`pipx install --force ./<previous-wheel>.whl`), restore the backed-up
+TOML and any rendered units/drop-ins, run `systemctl --user daemon-reload`,
+then restart and repeat `doctor`/`status -v`/copy-only checks. Preserve existing
+tag `v0.1.0`; do not move or delete it.
 
 
 ## Real-time microphone dictation
