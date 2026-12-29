@@ -256,7 +256,7 @@ out, parsed = _drive(["1", "n", "f13", "1", "", "4", "0.3",
 check("added f13" in out, "bind add path did not run")
 check("updated f13" in out, "bind edit path did not run")
 check("removed f13" in out, "bind remove path did not run")
-check("choose 1-7" in out, "action picker not rendered")
+check("choose 1-8" in out, "action picker not rendered")
 _, live_config = _drive(["1", "n", "rightshift", "", "6", "5", "0.25", "q", "s", "q"])
 check(live_config["key_bind"] == [{"key": "rightshift", "hold": "live_paste", "toggle": "live"}],
       "live playback binding must survive setup")
@@ -264,7 +264,7 @@ check("hold threshold" in out, "threshold prompt not rendered")
 check("key_bind" not in parsed, "removed bind must not be saved")
 
 # 4c. invalid inputs: unknown command, bad field number, bad field value
-out, _parsed = _drive(["9", "2", "99", "", "3", "5", "abc", "", "q"])
+out, _parsed = _drive(["9", "2", "99", "", "3", "6", "abc", "", "q"])
 check("unknown command: 9" in out, "unknown command path")
 check("no field #99" in out, "bad field number path")
 check("invalid value, not saved" in out, "bad field value path")
@@ -277,7 +277,7 @@ check(st._bind_summary(b) == "hold=record_send@0.25s · tap=record",
       f"bind summary: {st._bind_summary(b)}")
 check(st._bind_summary({"key": "x"}) == "(off)", "empty bind summary")
 check("no keys yet" in st._binds_line({}), "empty binds line")
-check(len(st._section_fields("Wake words")) == 10, "wake words section size")
+check(len(st._section_fields("Wake words")) == 11, "wake words section size")
 
 # ---------------------------------------------------------------------------
 if fails:

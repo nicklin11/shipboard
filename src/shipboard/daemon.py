@@ -33,6 +33,7 @@ from .config import (BOTH_SEND_ENTER, CHANNELS, KEEP_AUDIO_DIR,
 from .keys import _key_code, _key_label
 from .logstate import _log, _write_state
 from .stt import ClipboardError, _transcribe_copy, copy_transcript
+from .realtime import Output
 from .tinyasr import Engine, Recognition
 from .config import SHOW_TRANSCRIPT, TINYASR_DIR, TINYASR_LANG
 from .silence import SilenceTimer
@@ -242,6 +243,7 @@ class _Recording:
     lock: IO
     id: str
     recognition: Recognition | None = None
+    output: Output | None = None
 
     def trace(self, event: str) -> None:
         elapsed = time.monotonic() - self.started
@@ -290,7 +292,7 @@ class _Daemon:
 
     def _start_record(self, key: str | None = None, mode: str | None = None,
                       notify_label: str | None = None, *, playback: bool = False,
-                      wake: bool = False, autosend: bool = False) -> bool:
+                      wake: bool = False, autosend: bool = False, realtime: bool = False) -> bool:
         if self.recording or self._closing:
             return False
         # Acquire lock + tmp dir + recorder as one unit: on ANY failure
@@ -301,6 +303,9 @@ class _Daemon:
         tmp_dir: Path | None = None
         recognition = None
         try:
+            if realtime and not self._engine:
+                raise RuntimeError("realtime_send requires tinyasr_dir")
+            output = Output() if realtime else None
             lock_fh = open_lock(LOCK_PATH)
             try:
                 fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -312,6 +317,10 @@ class _Daemon:
             wav = tmp_dir / "rec.wav"
             if not playback and getattr(self, "_engine", None):
                 def preview(text):
+                    if output:
+                        with self._rec_claim:
+                            if not self._closing and self._session and self._session.recognition is recognition:
+                                output.preview(text)
                     if SHOW_TRANSCRIPT and sys.__stderr__ and sys.__stderr__.isatty():
                         with self._rec_claim:
                             if self._session and self._session.recognition is recognition:
@@ -337,8 +346,9 @@ class _Daemon:
             return False
 
         trigger = "wake" if wake else "playback" if playback else "key"
-        session = _Recording(trigger, mode or ("record_send" if autosend else "record"),
-                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex, recognition)
+        action = "realtime_send" if realtime else "record_send" if autosend else "record"
+        session = _Recording(trigger, mode or action,
+                             key, autosend, time.monotonic(), proc, tmp_dir, lock_fh, uuid4().hex, recognition, output)
         with self._rec_claim:
             if not self._closing:
                 self._session = session
@@ -455,6 +465,14 @@ class _Daemon:
                     text = session.recognition.finish()
                     with self._rec_claim:
                         if self._closing:
+                            return
+                        if session.output:
+                            sent = session.output.finish(text, BOTH_SEND_ENTER)
+                            outcome = "ok"
+                            delivery = "sent" if sent else "copied"
+                            _write_state(state=delivery)
+                            _notify("shipboard", "Real-time dictation complete" if sent else
+                                    "Check the draft. Full transcript copied without submitting.")
                             return
                         _, preview = copy_transcript(text)
                 elif playback:
@@ -605,7 +623,7 @@ class _Daemon:
             except Exception as exc:
                 _notify("shipboard", f"Failed to send: {exc}")
             return
-        if action in ("record", "record_send"):
+        if action in ("record", "record_send", "realtime_send"):
             # toggle/tap/hold share same start; autosend differs
             autosend = (action == "record_send")
             if self.recording:
@@ -613,7 +631,8 @@ class _Daemon:
                 if self._rec_key == key and not self._stop_blocked():
                     self._finish_record(autosend=autosend)
                 return
-            if self._start_record(key=key, mode=mode, autosend=autosend):
+            options = {"realtime": True} if action == "realtime_send" else {}
+            if self._start_record(key=key, mode=mode, autosend=autosend, **options):
                 # tap AND toggle have no "release to stop" (tap: the release
                 # already fired the start; toggle: same gesture when toggle
                 # overrides tap), so a single press needs its own stop signal:
@@ -725,7 +744,7 @@ class _Daemon:
         toggle = bind.get("toggle", "") or ""
         # Consume the release too, so stopping cannot start a second recording.
         if ((key or "").lower() == "rightalt"
-                and any(action in ("record", "record_send") for action in (toggle or tap, hold))
+                and any(action in ("record", "record_send", "realtime_send") for action in (toggle or tap, hold))
                 and getattr(self, "wake_rec", False)):
             generation = self._rec_gen
             self._ignored_down.add(code)

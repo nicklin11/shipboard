@@ -176,7 +176,8 @@ def _capture_key_cli() -> str | None:
 _ACTIONS_CLI = (("record", "copy only"), ("record_send", "copy+paste+Enter"),
                 ("paste", "paste clipboard"), ("", "off"),
                 ("live", "playback to clipboard"), ("live_paste", "playback to focused window"),
-                ("playback", "playback to Whisper on stop"))
+                ("playback", "playback to Whisper on stop"),
+                ("realtime_send", "stream microphone to window"))
 
 
 def _pick_action_cli(prompt: str, default: str = "") -> str:
@@ -592,11 +593,11 @@ def _tui_main() -> int:
         tap/hold/toggle = action pickers, hold_delay = seconds prompt."""
         rows = [
             ("Key", "key", "press key to re-bind"),
-            ("Tap (short)", "tap", "record / record_send / paste / live / live_paste / playback / off"),
-            ("Hold (long)", "hold", "record / record_send / paste / live / live_paste / playback / off"),
+            ("Tap (short)", "tap", "record / record_send / realtime_send / paste / live / live_paste / playback / off"),
+            ("Hold (long)", "hold", "record / record_send / realtime_send / paste / live / live_paste / playback / off"),
             ("Hold delay (s)", "hold_threshold", "seconds 0–5"),
             ("Toggle (start/stop)", "toggle",
-             "record / record_send / paste / live / live_paste / playback / off (overrides tap)"),
+             "record / record_send / realtime_send / paste / live / live_paste / playback / off (overrides tap)"),
         ]
         sel = 0
         while True:
