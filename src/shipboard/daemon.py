@@ -301,6 +301,7 @@ class _Daemon:
         self._hold_fired: set[int] = set()  # codes where hold threshold already fired
         self._pending_hold: dict[int, float] = {}  # code -> deadline
         self._pending_tap: dict[int, _PendingTap] = {}  # code -> deferred single-tap deadline
+        self._stop_tap_until: dict[int, float | None] = {}  # None until stop key is released
         self._double_tap_consumed: set[int] = set()  # second press already fired double_tap
         self._last_key_event: dict[int, float] = {}  # code -> last accepted press/release
         self._ignored_down: set[int] = set()  # presses swallowed by debounce
@@ -948,14 +949,7 @@ class _Daemon:
             if not tap:
                 continue
             try:
-                # During a Right Alt copy toggle, the stop gesture owns the
-                # tap even inside stop_guard. Never paste the old clipboard.
-                if (tap == "paste" and bind["key"].lower() == "rightalt"
-                        and bind.get("double_tap") == "record" and self.view.recording
-                        and self.view.key == bind["key"] and self.view.mode == "toggle"):
-                    if not self._stop_blocked():
-                        self._finish_record(generation=pending.generation, reason="tap")
-                elif tap == "paste" or not self.view.recording:
+                if tap == "paste" or not self.view.recording:
                     self._do_action(tap, bind["key"], "tap")
                 elif (self.view.key == bind["key"] and self.view.mode == "tap"
                       and not self._stop_blocked()):
@@ -1023,6 +1017,21 @@ class _Daemon:
             getattr(self, "_double_tap_consumed", set()).discard(code)
             self._finish_record(generation=generation, reason="wake_key")
             return
+        if key.lower() == "rightalt" and tap == "paste" and double_tap == "record":
+            until = self._stop_tap_until.pop(code, None)
+            if self.view.recording and self.view.key == key and self.view.mode == "toggle":
+                # Stop on down, before hold classification. Own the release
+                # here so _take_record cannot turn it into an ignored event.
+                self._key_down.pop(code, None)
+                self._clear_pending_tap(code)
+                self._stop_tap_until[code] = None
+                if not self._stop_blocked():
+                    self._finish_record(generation=self.view.generation, reason="tap")
+                return
+            if until is not None and now < until and not self.view.recording:
+                # The old double-tap stop gesture must not paste on click two.
+                self._double_tap_consumed.add(code)
+                return
         thr = float(bind.get("hold_threshold", _HOLD_THRESHOLD_DEFAULT))
         # toggle overrides tap
         if toggle:
@@ -1076,6 +1085,10 @@ class _Daemon:
         hold = bind.get("hold", "") or ""
         toggle = bind.get("toggle", "") or ""
         double_tap = bind.get("double_tap", "") or ""
+        if code in getattr(self, "_stop_tap_until", {}) and self._stop_tap_until[code] is None:
+            released = time.monotonic() if now is None else now
+            self._stop_tap_until[code] = released + bind.get("double_tap_window", _DOUBLE_TAP_WINDOW_DEFAULT)
+            return
         consumed = getattr(self, "_double_tap_consumed", None)
         if consumed and code in consumed:
             consumed.discard(code)

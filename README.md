@@ -270,8 +270,9 @@ immediately; the double-tap action runs with the same press-start/press-stop
 (`toggle`) semantics as `toggle`, so `double_tap = "record"` starts recording
 on the first double tap and stops it on the next without autosend.
 With the Right Alt combination above (`tap = "paste"`, `double_tap = "record"`),
-a single tap during that recording also stops it when the double-tap window
-expires. It never pastes, even if the stop guard blocks the stop. The result
+pressing Right Alt during that recording stops it immediately on key-down
+after the stop guard. Holding the key does not start another recording.
+The release and a second click within the double-tap window never paste. The result
 goes to the clipboard. A recognized
 double tap suppresses both the single-tap and hold actions for that gesture,
 including when the second press is held. A press at or after the deadline is a

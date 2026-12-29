@@ -464,3 +464,34 @@ def test_hold_released_during_teardown_is_not_replayed(daemon, monkeypatch):
     d._manual.submit(lambda: None).result(3)
     sb.start_recording.assert_called_once()
     sb.send_keys.assert_not_called()
+
+
+def test_rightalt_stops_on_down_with_real_owner_cleanup(daemon, monkeypatch):
+    d = daemon
+    monkeypatch.setattr(sb, "STOP_GUARD", 0)
+    monkeypatch.setattr(d, "_binding_for", lambda code: {
+        "key": "rightalt", "hold": "realtime_send", "tap": "paste",
+        "double_tap": "record", "double_tap_window": .25, "hold_threshold": .25})
+
+    def press(now):
+        d._key_down[100] = now
+        d._on_key_press(100, now)
+
+    press(1.)
+    d._on_key_release(100, 1.05)
+    press(1.15)
+    d._on_key_release(100, 1.2)
+    assert d.view.recording
+    press(3.)
+    assert d._finalizing
+    assert complete(d) == "copied"
+    assert d._note_release(100, 3.4)
+    d._on_key_release(100, 3.4)
+    press(3.5)
+    d._on_key_release(100, 3.55)
+    d._expire_pending_taps(4.)
+    d._manual.submit(lambda: None).result(3)
+    sb.stop_recording.assert_called_once()
+    stt.copy_to_clipboard.assert_called_once()
+    sb.send_keys.assert_not_called()
+    assert not d._key_down and not d._pending_hold and not d._pending_tap

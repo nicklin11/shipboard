@@ -180,16 +180,24 @@ class DoubleTapTests(unittest.TestCase):
         d._finish_record.assert_called_once_with(generation=7, reason="tap")
         d._do_action.assert_not_called()
 
-    def test_silence_before_stop_tap_deadline_never_pastes(self):
-        d = make_daemon(parse_bind())
+    def test_stop_on_press_even_when_held_and_swallow_second_click(self):
+        d = make_daemon(parse_bind(hold="realtime_send"))
         d.view = daemon.CaptureView(7, "recording", "key", 1., "rightalt", "toggle")
-        d._finish_record = Mock()
         d._do_action = Mock()
-        self.tap(d, 2.)
-        d.view = daemon.CaptureView(7)
-        d._expire_pending_taps(2.4)
-        d._finish_record.assert_not_called()
+        d._finish_record = Mock(side_effect=lambda **kw: setattr(d, "view", daemon.CaptureView(7)))
+        self.clock.now = 2.
+        d._key_down[CODE] = 2.  # run() registers the down before dispatch
+        self.press(d)
+        d._finish_record.assert_called_once_with(generation=7, reason="tap")
+        self.clock.now = 2.4
+        d._expire_pending_holds(2.4, [FakeDevice(True)])
+        self.release(d)
+        self.tap(d, 2.5)
+        d._expire_pending_taps(3.)
         d._do_action.assert_not_called()
+        self.tap(d, 3.1)
+        d._expire_pending_taps(3.4)
+        d._do_action.assert_called_once_with("paste", "rightalt", "tap")
 
     def test_double_tap_reuses_toggle_lifecycle_for_playback(self):
         bind = parse_bind(tap="", hold="", double_tap="playback")
