@@ -36,6 +36,9 @@ class Output:
         self.editor = None
         self.ime = None
         self.blocked = False
+        self.failure_reason = None
+        self.backend = "none"
+        self.ime_reason = None
         # Submit-enabled PTT needs the same verified AT-SPI field from the
         # first draft through Activate. Wayland only supports committing text.
         if self.target and allow_ime and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
@@ -43,11 +46,22 @@ class Output:
                 self.ime = ime.connect()
             except ime.UnsafeContext:
                 self.blocked = True
+                self.failure_reason = "ime_unsafe_context"
+                self.backend = "ime"
         if not self.blocked and not self.ime and self.target and self.target[1]:
             try:
                 self.editor = Editor(self.target[1])
             except OSError:
                 pass
+        if self.ime:
+            self.backend = "ime"
+        elif self.editor:
+            self.backend = "editor"
+        elif self.target is None:
+            self.backend = "none"
+        else:
+            self.backend = "unavailable"
+
         self.finished = False
         self.cancel = threading.Event()
         self.written = ""
@@ -110,26 +124,64 @@ class Output:
         if self.worker:
             self.worker.join()
         if self.ime:
+            # Preserve reason for post-close diagnostics.
+            if self.ime.reason:
+                self.ime_reason = self.ime.reason
+                if not self.failure_reason:
+                    self.failure_reason = f"ime:{self.ime.reason}"
             self.ime.close()
             self.ime = None
         if self.editor:
             self.editor.close()
             self.editor = None
 
+    def _fail(self, reason):
+        if self.failure_reason is None:
+            self.failure_reason = reason
+        self.blocked = True
+
+    def diagnostics(self):
+        parts = [f"backend={self.backend}"]
+        reason = self.ime_reason or (self.ime.reason if self.ime else None)
+        if reason:
+            parts.append(f"ime_reason={reason}")
+        if self.failure_reason:
+            parts.append(f"failure={self.failure_reason}")
+        if self.blocked:
+            parts.append("blocked=1")
+        if self.deferred:
+            parts.append("deferred=1")
+        return " ".join(parts)
+
     def render(self, text, enter=False, *, final=False):
         if DRY_RUN or self.blocked or self.cancel.is_set():
             return False
         try:
-            if not (self.editor or self.ime) or focus() != self.target:
+            if not (self.editor or self.ime):
+                self._fail("no_backend")
                 self._mark("unverified")
-                self.blocked = True
+                return False
+            current = focus()
+            if current != self.target:
+                if self.ime:
+                    self.ime._note("focus_mismatch")
+                    self.ime.changed = True
+                self._fail("focus_mismatch")
+                self._mark("unverified")
                 return False
             if self.cancel.is_set() or (self.closed and not final):
                 return False
             if self.ime:
                 self._mark("commit" if final else "preedit")
-                if not self.ime.update(text, final, cancelled=lambda: (
-                        self.cancel.is_set() or (self.closed and not final))):
+                try:
+                    updated = self.ime.update(text, final, cancelled=lambda: (
+                        self.cancel.is_set() or (self.closed and not final)))
+                except OSError as exc:
+                    detail = str(exc).replace("Input context blocked: ", "").replace("Input context lost: ", "")
+                    self._fail(f"ime:{detail or 'oserror'}")
+                    self._mark("output_error")
+                    return False
+                if not updated:
                     return False
                 self.written = text
                 self._mark("rendered")
@@ -140,12 +192,17 @@ class Output:
             self._mark("rendered")
             if enter:
                 if focus() != self.target or self.cancel.is_set():
+                    if not self.cancel.is_set():
+                        if self.ime:
+                            self.ime._note("focus_mismatch_before_enter")
+                            self.ime.changed = True
+                        self._fail("focus_mismatch_before_enter")
                     return False
                 self.editor.enter(text)
             return True
-        except Exception:
+        except Exception as exc:
+            self._fail(f"{'ime' if self.ime else 'editor'}:{type(exc).__name__}")
             self._mark("output_error")
-            self.blocked = True
             return False
 
     def preview(self, draft):

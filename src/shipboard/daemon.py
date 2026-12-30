@@ -719,10 +719,12 @@ class _Daemon:
                 self._recover(session)
             return "error"
         finally:
+            diag = session.output.diagnostics() if session.output else ""
             self._cleanup(session)
             if session.timing:
                 session.timing.mark("complete")
-            session.trace(f"complete processing={outcome} delivery={delivery}")
+            suffix = f" {diag}" if diag else ""
+            session.trace(f"complete processing={outcome} delivery={delivery}{suffix}")
 
     def _playback_busy(self, event) -> bool:
         bind = self._binding_for(event.code)

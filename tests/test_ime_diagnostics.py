@@ -1,0 +1,162 @@
+"""Privacy-preserving diagnostics for IME realtime failures (no transcript content)."""
+import os
+import sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from shipboard import daemon, ime, realtime
+
+
+def context():
+    client = ime.Preedit(Mock())
+    client.event(0, b"")  # activate
+    client.event(5, b"")  # done
+    client.sync = Mock()
+    client.send = Mock()
+    return client
+
+
+# Deactivate mid-hold: reason is reported, preedit is not cleared on close.
+client = context()
+client.event(2, ime.string(b"hi") + ime.words(2, 2))
+client.update("draft")
+client.event(1, b"")  # deactivate
+try:
+    client.update("next")
+except OSError as exc:
+    assert "deactivate" in str(exc)
+else:
+    raise AssertionError("deactivate not detected")
+assert client.reason == "deactivate"
+assert client.lost is True
+client.send.reset_mock()
+client.close()
+# No set_preedit_string/commit/commit_string should be sent after lost context.
+assert client.send.call_args_list == []
+client.sock.close.assert_called_once()
+
+# Surrounding text change: reason is reported, close does not erase preedit.
+client = context()
+client.event(2, ime.string(b"ab") + ime.words(2, 2))
+client.update("draft")
+client.event(2, ime.string(b"axb") + ime.words(3, 3))  # text changed
+try:
+    client.update("next")
+except OSError as exc:
+    assert "surrounding_text_changed" in str(exc)
+else:
+    raise AssertionError("context change not detected")
+assert client.reason == "surrounding_text_changed"
+assert client.changed is True
+client.send.reset_mock()
+client.close()
+assert client.send.call_args_list == []
+client.sock.close.assert_called_once()
+
+# Selection change is also a blocking reason.
+client = context()
+client.event(2, ime.string(b"ab") + ime.words(1, 2))
+try:
+    client.update("draft")
+except OSError as exc:
+    assert "surrounding_text_selection" in str(exc)
+else:
+    raise AssertionError("selection not detected")
+assert client.reason == "surrounding_text_selection"
+
+# Output captures IME reason without exposing transcript.
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)),
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "copy_to_clipboard") as copy):
+    client = connect.return_value = context()
+    out = realtime.Output()
+    out.preview("hello")
+    client.event(1, b"")  # deactivate mid-hold
+    out.preview("world")
+    assert out.blocked is True
+    assert out.failure_reason == "ime:deactivate"
+    diag = out.diagnostics()
+    assert "backend=ime" in diag
+    assert "ime_reason=deactivate" in diag
+    assert "failure=ime:deactivate" in diag
+    assert "blocked=1" in diag
+    # No transcript content in diagnostics.
+    assert "hello" not in diag and "world" not in diag
+    copy.reset_mock()
+    sent = out.finish("final text", False)
+    assert sent is False
+    copy.assert_called_once_with("final text")
+    # After close/finish, diagnostics still available.
+    diag2 = out.diagnostics()
+    assert "ime_reason=deactivate" in diag2
+    # Close must not have tried to clear preedit on a lost context.
+    clears = [c.args for c in client.send.call_args_list if c.args[1] == 1
+              and c.args[2] == ime.string(b"") + ime.words(0, 0)]
+    assert clears == []
+
+# Focus mismatch blocks safely and does not clear IME preedit.
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)) as focus,
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "copy_to_clipboard")):
+    client = connect.return_value = context()
+    out = realtime.Output()
+    out.preview("hello")
+    focus.return_value = (9, 99)
+    out.preview("world")
+    assert out.failure_reason == "focus_mismatch"
+    assert client.changed is True  # marked unsafe so close won't clear
+    assert client.reason == "focus_mismatch"
+    client.send.reset_mock()
+    out.close()
+    clears = [c.args for c in client.send.call_args_list if c.args[1] == 1
+              and c.args[2] == ime.string(b"") + ime.words(0, 0)]
+    assert clears == []
+
+# Daemon completion trace includes realtime diagnostics (no transcript).
+d = daemon._Daemon()
+tmp = Path(os.environ.get("TMPDIR", "/tmp")) / f"shipboard-ime-diag-{os.getpid()}"
+tmp.mkdir(exist_ok=True)
+wav = tmp / "rec.wav"
+# minimal wav header + silence
+import wave, io
+buf = io.BytesIO()
+with wave.open(buf, "wb") as wf:
+    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000)
+    wf.writeframes(b"\x00\x00" * 1600)
+wav.write_bytes(buf.getvalue())
+
+class FakeProc:
+    error = None
+    def poll(self):
+        return 0
+
+class FakeRecognition:
+    def finish(self):
+        return "hello world"
+    def cancel(self):
+        pass
+
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)),
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "copy_to_clipboard"),
+      patch.object(daemon, "KEEP_AUDIO_DIR", None),
+      patch.object(daemon, "_notify")):
+    client = connect.return_value = context()
+    out = realtime.Output()
+    # Simulate mid-hold deactivate before final.
+    client.event(1, b"")
+    session = daemon._Recording(
+        "key", "hold", "rightalt", False, 0.0, FakeProc(), tmp,
+        open(os.devnull), "diag-session", None, False,
+        FakeRecognition(), out, None, None)
+    traces = []
+    object.__setattr__(session, 'trace', lambda msg: traces.append(msg))
+    d._process(session, 5.0)
+    assert any("ime_reason=deactivate" in msg and "failure=ime:deactivate" in msg for msg in traces), traces
+    assert not any("hello world" in msg for msg in traces)
+
+print("ok")
