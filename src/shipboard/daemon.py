@@ -8,6 +8,7 @@ import math
 import os
 import queue
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,14 @@ def _input_access_issue() -> str:
     paths = sorted(glob.glob("/dev/input/event*"))
     if not paths:
         return ""  # no input devices at all
+    for path in paths:
+        name = Path("/sys/class/input") / Path(path).name / "device/name"
+        try:
+            if name.read_text().strip() == "shipboard-keys" and not os.access(path, os.R_OK):
+                return ("Key relay device is unreadable. Try restarting the relay:\n"
+                        "sudo systemctl restart shipboard-key-relay")
+        except OSError:
+            continue
     forbidden = False
     for p in paths:
         try:
@@ -135,10 +144,15 @@ def _input_access_issue() -> str:
     if gname in mine:
         return (f"keys off: /dev/input unreadable despite being in group "
                 f"'{gname}' (session needs log out/in or a udev rule)")
-    # Don't steer people into `input`: it hands every program a keylogger.
-    return ("keys off: /dev/input not readable — install the key relay: "
-            "sudo contrib/key-relay/install.sh --keys <your keys> "
-            f"(joining '{gname}' also works but lets any program read all typing)")
+    keys = ",".join(dict.fromkeys(b["key"] for b in KEY_BINDINGS if b.get("key")))
+    return ("Input devices inaccessible. Install or update the key relay "
+            "from the Shipboard checkout:\n"
+            f"sudo contrib/key-relay/install.sh --keys {shlex.quote(keys)}")
+
+
+def _hotkey_warning() -> str:
+    hint = _input_access_issue() or "Check configured keys and connected keyboards with shipboard doctor."
+    return f"Hotkeys unavailable: trigger keys not found on evdev.\n{hint}"
 
 
 def run_record_cycle(autosend: bool, seconds: float = 0.0) -> int:
@@ -1150,13 +1164,9 @@ class _Daemon:
             self._start_reader("wake-listener", _wake_listen, self, self._stop_event)
         devices = _watch_devices()
         if not devices and KEY_BINDINGS:
-            hint = _input_access_issue()
-            msg = "Daemon: trigger keys not found on evdev (wake words still on)"
-            if hint:
-                msg += f"\n{hint}"
+            msg = _hotkey_warning()
             self._notice(msg)
-            if hint:
-                print(f"shipboard: {hint}", file=sys.stderr)
+            print(f"shipboard: {msg}", file=sys.stderr)
         rescan_at = time.monotonic() + _RESCAN_INTERVAL
         while not self.exit_requested:
             now = time.monotonic()

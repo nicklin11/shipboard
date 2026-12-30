@@ -19,7 +19,7 @@ from .actions import _notify, copy_to_clipboard, normalize_text, send_keys
 from .backend import backend_main
 from .config import (DAEMON_LOCK_PATH, LOCK_PATH, SCROLL_SEND_ENTER,
                      SHOW_TRANSCRIPT)
-from .daemon import _Daemon, run_record_cycle
+from .daemon import _Daemon, _hotkey_warning, _watch_devices, run_record_cycle
 from .failed import list_failed
 from .locks import manual_paste, open_lock
 from .logstate import STATE_PATH, _current_state, _daemon_running, _status_main
@@ -244,13 +244,31 @@ def _daemon_main() -> int:
     return 0
 
 
+def _report_hotkeys() -> None:
+    """Detached children cannot write to our terminal. Probe with the same config."""
+    from .config import KEY_BINDINGS
+
+    if not any(b.get("key") for b in KEY_BINDINGS):
+        return
+    try:
+        devices = _watch_devices()
+        if not devices:
+            print(f"shipboard: {_hotkey_warning()}", file=sys.stderr)
+        for device in devices:
+            device.close()
+    except (ImportError, OSError, SystemExit) as exc:
+        print(f"shipboard: cannot check hotkeys: {exc}", file=sys.stderr)
+
+
 def _start_daemon(logfile=None) -> int:
     """Start the daemon detached; alias for the `daemon`/`start` subcommands."""
     if _daemon_pids():
         print("shipboard: daemon already running", file=sys.stderr)
+        _report_hotkeys()
         return 0
     _spawn_daemon(logfile)
     print("shipboard: daemon started (detached)")
+    _report_hotkeys()
     return 0
 
 
@@ -272,6 +290,7 @@ def _stop_daemon() -> int:
 def _restart_main(logfile=None, *, no_log=False) -> int:
     """Restart the daemon (the `restart` subcommand)."""
     print(f"shipboard: {_restart_daemon(logfile, no_log=no_log)}")
+    _report_hotkeys()
     return 0
 
 
