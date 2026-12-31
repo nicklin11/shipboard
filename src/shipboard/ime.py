@@ -31,6 +31,7 @@ class Preedit:
         self.sensitive = False
         self.context = None
         self.changed = False
+        self.reason = None
 
     def send(self, obj, opcode, args=b""):
         self.sock.sendall(words(obj, ((8 + len(args)) << 16) | opcode) + args)
@@ -71,26 +72,43 @@ class Preedit:
             elif obj == 6:
                 self.event(op, data)
 
+    def _note(self, reason):
+        if self.reason is None:
+            self.reason = reason
+
     def event(self, op, data):
         if op == 0:  # activate
+            if self.active:
+                self._note("activate_while_active")
             self.lost |= self.active
             self.active = True
-        elif op in (1, 6):  # deactivate / unavailable
+        elif op == 1:  # deactivate
+            self._note("deactivate")
+            self.lost = True
+        elif op == 6:  # unavailable
+            self._note("unavailable")
             self.lost = True
         elif op == 2:  # surrounding_text, cursor and anchor in UTF-8 bytes
             size, = struct.unpack_from("=I", data)
             cursor, anchor = struct.unpack("=II", data[-8:])
             if not size or 4 + ((size + 3) & ~3) + 8 != len(data) or cursor >= size:
+                self._note("surrounding_text_malformed")
                 self.changed = True
                 return
             # Ignore wire padding and keep no surrounding text.
             context = (hash(bytes(data[4:4 + size])), cursor)
-            if cursor != anchor or (self.context is not None and context != self.context):
+            if cursor != anchor:
+                self._note("surrounding_text_selection")
+                self.changed = True
+            elif self.context is not None and context != self.context:
+                self._note("surrounding_text_changed")
                 self.changed = True
             self.context = context
         elif op == 4:
             hints, purpose = struct.unpack("=II", data)
-            self.sensitive |= bool(hints & 0xc0 or purpose in (8, 9))
+            if hints & 0xc0 or purpose in (8, 9):
+                self._note("content_type_sensitive")
+                self.sensitive = True
         elif op == 5:
             self.serial += 1
 
@@ -116,7 +134,8 @@ class Preedit:
     def update(self, text, final=False, *, cancelled=None):
         self.sync()
         if self.lost or self.sensitive or (self.changed and (text or final)):
-            raise OSError("Input context changed")
+            reason = self.reason or ("sensitive" if self.sensitive else "context_changed")
+            raise OSError(f"Input context blocked: {reason}")
         data = text.encode()
         if len(data) > 4000:
             if final:
@@ -132,12 +151,13 @@ class Preedit:
         self.send(6, 3, words(self.serial))
         self.sync()
         if self.lost or self.sensitive:
-            raise OSError("Input context lost")
+            reason = self.reason or ("sensitive" if self.sensitive else "context_lost")
+            raise OSError(f"Input context lost: {reason}")
         return True
 
     def close(self):
         try:
-            if self.visible and not self.lost:
+            if self.visible and not (self.lost or self.sensitive or self.changed):
                 self.update("")
         except (OSError, struct.error):
             pass
