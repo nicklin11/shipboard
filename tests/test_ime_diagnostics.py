@@ -214,8 +214,85 @@ def test_revision_diagnostics_with_wire_context():
             assert revision not in diag and "different" not in diag
 
 
+def test_revision_trail_records_successful_and_blocked_append():
+    with (patch.object(realtime, "focus", return_value=(7, 42)),
+          patch.object(realtime, "DRY_RUN", False),
+          patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+          patch.object(ime, "connect") as connect,
+          patch.object(realtime, "copy_to_clipboard")):
+        client = connect.return_value = context()
+        out = realtime.Output()
+        client.event(2, bytearray(ime.string(b"") + ime.words(0, 0)))
+        assert out.render("ab")
+        assert out.render("abc")
+        client.event(3, ime.words(0))
+        client.event(2, bytearray(ime.string(b"abc") + ime.words(3, 3)))
+        assert not out.render("abcd")
+        diag = out.diagnostics()
+        for token in (
+            "rev_ok=I1A1R0F0",
+            "rev_fail=I0A1R0F0",
+            "ctx_cause=im",
+            "ctx_im_insert",
+            "req_initial",
+            "rev_initial_ok",
+            "req_append",
+            "rev_append_ok",
+            "rev_append_fail",
+        ):
+            assert token in diag, (token, diag)
+        assert "ab" not in diag and "abc" not in diag and "abcd" not in diag
+        out.close()
+        assert "rev_append_fail" in out.diagnostics()
+
+
+def test_revision_trail_records_external_replacement_block():
+    with (patch.object(realtime, "focus", return_value=(7, 42)),
+          patch.object(realtime, "DRY_RUN", False),
+          patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+          patch.object(ime, "connect") as connect,
+          patch.object(realtime, "copy_to_clipboard")):
+        client = connect.return_value = context()
+        out = realtime.Output()
+        client.event(2, bytearray(ime.string(b"") + ime.words(0, 0)))
+        assert out.render("abc")
+        assert out.render("xyz")
+        client.event(3, ime.words(1))
+        client.event(2, bytearray(ime.string(b"external") + ime.words(0, 0)))
+        assert not out.render("new")
+        diag = out.diagnostics()
+        for token in (
+            "rev_ok=I1A0R1F0",
+            "rev_fail=I0A0R1F0",
+            "ctx_cause=other",
+            "ctx_other_samepos",
+            "rev_replace_ok",
+            "rev_replace_fail",
+        ):
+            assert token in diag, (token, diag)
+        assert "abc" not in diag and "xyz" not in diag
+        assert "external" not in diag and "new" not in diag
+        out.close()
+
+
+def test_text_change_cause_resets_after_done():
+    client = context()
+    client.event(2, bytearray(ime.string(b"") + ime.words(0, 0)))
+    client.event(3, ime.words(1))
+    client.event(2, bytearray(ime.string(b"external") + ime.words(0, 0)))
+    assert client.last_cause == "other"
+    client.event(5, b"")
+    client.event(2, bytearray(ime.string(b"external2") + ime.words(0, 0)))
+    assert client.last_cause == "im"
+    trail = ",".join(client.trail)
+    assert "ctx_other_samepos" in trail and "ctx_im_samepos" in trail
+
+
 if __name__ == "__main__":
     test_ime_exception_message_is_private()
     test_context_diagnostics_preserve_block()
     test_revision_diagnostics_with_wire_context()
+    test_revision_trail_records_successful_and_blocked_append()
+    test_revision_trail_records_external_replacement_block()
+    test_text_change_cause_resets_after_done()
     print("ok")
