@@ -12,6 +12,23 @@ from .stt import _strip_credits
 
 
 def focus():
+    if os.getenv("UMBRIEL_SOCKET"):
+        # Never use a stale socket from a nested compositor.
+        if os.getenv("NIRI_SOCKET"):
+            return None
+        try:
+            window = json.loads(subprocess.check_output(
+                ["umbriel", "focused-window", "--json"], timeout=0.4,
+                stderr=subprocess.DEVNULL))
+            if (isinstance(window, dict) and window.get("focused") is True
+                    and window.get("xwayland") is False
+                    and isinstance(window.get("id"), str) and window["id"]
+                    and type(window.get("pid")) is int and window["pid"] > 0):
+                # Keep PID in the focus identity, but disable AT-SPI fallback.
+                return (window["id"], window["pid"]), None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
     if not os.getenv("NIRI_SOCKET"):
         return None
     try:
