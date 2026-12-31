@@ -159,7 +159,6 @@ with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
     assert any("ime_reason=deactivate" in msg and "failure=ime:deactivate" in msg for msg in traces), traces
     assert not any("hello world" in msg for msg in traces)
 
-print("ok")
 
 
 def test_ime_exception_message_is_private():
@@ -185,5 +184,38 @@ def test_context_diagnostics_preserve_block():
         client = context()
         client.event(2, ime.string(b"abc") + ime.words(1, 1))
         client.update("XYZ")
-        client.event(2, ime.string(text) + ime.words(pos, pos))
+        client.event(2, bytearray(ime.string(text) + ime.words(pos, pos)))
         assert client.changed and client.context_change == label
+        assert client.reason == "surrounding_text_changed"
+        client.send.reset_mock()
+        client.close()
+        client.send.assert_not_called()
+
+
+def test_revision_diagnostics_with_wire_context():
+    for revision, kind in [("abc", "append"), ("xyz", "replace")]:
+        with (patch.object(realtime, "focus", return_value=(7, 42)),
+              patch.object(realtime, "DRY_RUN", False),
+              patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+              patch.object(ime, "connect") as connect):
+            client = connect.return_value = context()
+            out = realtime.Output()
+            client.event(2, bytearray(ime.string(b"") + ime.words(0, 0)))
+            assert out.render("ab")
+            assert out.render(revision)
+            client.send.reset_mock()
+            client.event(2, bytearray(ime.string(revision.encode()) + ime.words(3, 3)))
+            assert not out.render("different")
+            out.close()
+            client.send.assert_not_called()
+            diag = out.diagnostics()
+            assert f"last_preview={kind}" in diag and "attempt=replace" in diag
+            assert "change=draft_inserted" in diag and "blocked=1" in diag
+            assert revision not in diag and "different" not in diag
+
+
+if __name__ == "__main__":
+    test_ime_exception_message_is_private()
+    test_context_diagnostics_preserve_block()
+    test_revision_diagnostics_with_wire_context()
+    print("ok")

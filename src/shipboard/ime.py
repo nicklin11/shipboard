@@ -104,7 +104,7 @@ class Preedit:
                 self.changed = True
             elif self.context is not None and context != self.context:
                 if not self.changed:
-                    self.context_change = self._classify_change(data[4:3 + size], cursor)
+                    self.context_change = self._classify_change(bytes(data[4:3 + size]), cursor)
                 self._note("surrounding_text_changed")
                 self.changed = True
             self.context = context

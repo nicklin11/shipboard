@@ -56,6 +56,8 @@ class Output:
         self.failure_reason = None
         self.backend = "none"
         self.ime_reason = self.context_change = None
+        self.last_preview = self.ime_attempt = None
+        self.replacements = 0
         self.previews = self.submitted = 0
         # Submit-enabled PTT needs the same verified AT-SPI field from the
         # first draft through Activate. Wayland only supports committing text.
@@ -167,6 +169,10 @@ class Output:
             parts.append(f"ime_reason={reason}")
         if self.context_change:
             parts.append(f"change={self.context_change}")
+        if self.last_preview:
+            parts.extend((f"last_preview={self.last_preview}", f"replacements={self.replacements}"))
+        if self.blocked and self.ime_attempt:
+            parts.append(f"attempt={self.ime_attempt}")
         if self.failure_reason:
             parts.append(f"failure={self.failure_reason}")
         if self.blocked:
@@ -195,6 +201,12 @@ class Output:
                 return False
             if self.ime:
                 self._mark("commit" if final else "preedit")
+                if final:
+                    self.ime_attempt = "final"
+                elif not self.previews:
+                    self.ime_attempt = "initial"
+                else:
+                    self.ime_attempt = "append" if text.startswith(self.written) else "replace"
                 try:
                     updated = self.ime.update(text, final, cancelled=lambda: (
                         self.cancel.is_set() or (self.closed and not final)))
@@ -207,7 +219,10 @@ class Output:
                     return False
                 self.written = text
                 if not final:
+                    self.last_preview = self.ime_attempt
+                    self.replacements += self.last_preview == "replace"
                     self.previews += 1
+                self.ime_attempt = None
                 self._mark("rendered")
                 return not enter  # No field-scoped Activate in input-method-v2.
             self._mark("replace_range")
