@@ -55,7 +55,7 @@ class Output:
         self.blocked = False
         self.failure_reason = None
         self.backend = "none"
-        self.ime_reason = None
+        self.ime_reason = self.context_change = None
         self.previews = self.submitted = 0
         # Submit-enabled PTT needs the same verified AT-SPI field from the
         # first draft through Activate. Wayland only supports committing text.
@@ -143,6 +143,7 @@ class Output:
         if self.worker:
             self.worker.join()
         if self.ime:
+            self.context_change = self.ime.context_change
             # Preserve reason for post-close diagnostics.
             if self.ime.reason:
                 self.ime_reason = self.ime.reason
@@ -164,6 +165,8 @@ class Output:
         reason = self.ime_reason or (self.ime.reason if self.ime else None)
         if reason:
             parts.append(f"ime_reason={reason}")
+        if self.context_change:
+            parts.append(f"change={self.context_change}")
         if self.failure_reason:
             parts.append(f"failure={self.failure_reason}")
         if self.blocked:

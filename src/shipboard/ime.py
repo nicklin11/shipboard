@@ -30,6 +30,8 @@ class Preedit:
         self.active = self.lost = self.visible = False
         self.sensitive = False
         self.context = None
+        self.draft_signature = None
+        self.context_change = None
         self.changed = False
         self.reason = None
 
@@ -101,6 +103,8 @@ class Preedit:
                 self._note("surrounding_text_selection")
                 self.changed = True
             elif self.context is not None and context != self.context:
+                if not self.changed:
+                    self.context_change = self._classify_change(data[4:3 + size], cursor)
                 self._note("surrounding_text_changed")
                 self.changed = True
             self.context = context
@@ -111,6 +115,22 @@ class Preedit:
                 self.sensitive = True
         elif op == 5:
             self.serial += 1
+
+    def _classify_change(self, text, cursor):
+        # Compare in memory only. Log neither bytes, offsets nor fingerprints.
+        before, pos = self.context
+        if before == hash(text + b"\0"):
+            return "cursor"
+        if self.draft_signature:
+            length, signature = self.draft_signature
+            if (cursor == pos + length and hash(text[pos:cursor]) == signature
+                    and hash(text[:pos] + text[cursor:] + b"\0") == before):
+                return "draft_inserted"
+            if cursor >= length and hash(text[cursor-length:cursor]) == signature:
+                return "draft_suffix"
+        if not text:
+            return "empty"
+        return "same_cursor" if cursor == pos else "other"
 
     def bind(self):
         self.send(1, 1, words(2))
@@ -147,6 +167,7 @@ class Preedit:
         self.send(6, 1, string(draft) + words(len(draft), len(draft)))
         if final:
             self.send(6, 0, string(data))
+        self.draft_signature = (len(draft), hash(draft)) if draft else None
         self.visible = bool(draft)
         self.send(6, 3, words(self.serial))
         self.sync()

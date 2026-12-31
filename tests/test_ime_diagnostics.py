@@ -176,3 +176,14 @@ def test_ime_exception_message_is_private():
         out.close()
         assert "private" not in out.diagnostics()
         assert "previews=1" in out.diagnostics()
+
+
+def test_context_diagnostics_preserve_block():
+    for text, pos, label in [(b"abc", 2, "cursor"), (b"aXYZbc", 4, "draft_inserted"),
+                             (b"xXYZ", 4, "draft_suffix"), (b"", 0, "empty"),
+                             (b"axc", 1, "same_cursor"), (b"def", 3, "other")]:
+        client = context()
+        client.event(2, ime.string(b"abc") + ime.words(1, 1))
+        client.update("XYZ")
+        client.event(2, ime.string(text) + ime.words(pos, pos))
+        assert client.changed and client.context_change == label
