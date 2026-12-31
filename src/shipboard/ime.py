@@ -23,6 +23,8 @@ class UnsafeContext(Exception):
 
 
 class Preedit:
+    TRAIL_LIMIT = 48
+
     def __init__(self, sock):
         self.sock = sock
         self.globals = {}
@@ -34,6 +36,15 @@ class Preedit:
         self.context_change = None
         self.changed = False
         self.reason = None
+        # text_change_cause is double-buffered until the next done event.
+        self.pending_cause = 0
+        self.last_cause = None
+        self.trail = []
+
+    def _trail(self, code):
+        self.trail.append(code)
+        if len(self.trail) > self.TRAIL_LIMIT:
+            del self.trail[:-self.TRAIL_LIMIT]
 
     def send(self, obj, opcode, args=b""):
         self.sock.sendall(words(obj, ((8 + len(args)) << 16) | opcode) + args)
@@ -82,39 +93,74 @@ class Preedit:
         if op == 0:  # activate
             if self.active:
                 self._note("activate_while_active")
+                self._trail("activate_while_active")
+            else:
+                self._trail("activate")
             self.lost |= self.active
             self.active = True
+            self.pending_cause = 0
+            self.last_cause = None
         elif op == 1:  # deactivate
             self._note("deactivate")
+            self._trail("deactivate")
             self.lost = True
         elif op == 6:  # unavailable
             self._note("unavailable")
+            self._trail("unavailable")
             self.lost = True
         elif op == 2:  # surrounding_text, cursor and anchor in UTF-8 bytes
             size, = struct.unpack_from("=I", data)
             cursor, anchor = struct.unpack("=II", data[-8:])
+            cause = {0: "im", 1: "other"}.get(self.pending_cause, f"cause{self.pending_cause}")
             if not size or 4 + ((size + 3) & ~3) + 8 != len(data) or cursor >= size:
+                self.last_cause = cause
                 self._note("surrounding_text_malformed")
+                self._trail("ctx_malformed")
                 self.changed = True
                 return
             # Ignore wire padding and keep no surrounding text.
             context = (hash(bytes(data[4:4 + size])), cursor)
             if cursor != anchor:
+                self.last_cause = cause
                 self._note("surrounding_text_selection")
+                self._trail(f"ctx_{cause}_selection")
                 self.changed = True
             elif self.context is not None and context != self.context:
+                change = self._classify_change(bytes(data[4:3 + size]), cursor)
                 if not self.changed:
-                    self.context_change = self._classify_change(bytes(data[4:3 + size]), cursor)
+                    self.context_change = change
+                self.last_cause = cause
+                self._trail(f"ctx_{cause}_{self._change_code(change)}")
                 self._note("surrounding_text_changed")
                 self.changed = True
+            elif self.context is None:
+                self._trail("ctx_initial")
             self.context = context
+        elif op == 3:  # text_change_cause, applied with the following done
+            if len(data) == 4:
+                self.pending_cause, = struct.unpack_from("=I", data)
+                cause_code = {0: "im", 1: "other"}.get(self.pending_cause, "unknown")
+                self._trail(f"cause_{cause_code}")
         elif op == 4:
             hints, purpose = struct.unpack("=II", data)
             if hints & 0xc0 or purpose in (8, 9):
                 self._note("content_type_sensitive")
+                self._trail("content_sensitive")
                 self.sensitive = True
         elif op == 5:
             self.serial += 1
+            self.pending_cause = 0
+
+    @staticmethod
+    def _change_code(label):
+        return {
+            "cursor": "cursor",
+            "draft_inserted": "insert",
+            "draft_suffix": "suffix",
+            "empty": "empty",
+            "same_cursor": "samepos",
+            "other": "other",
+        }.get(label, "unknown")
 
     def _classify_change(self, text, cursor):
         # Compare in memory only. Log neither bytes, offsets nor fingerprints.

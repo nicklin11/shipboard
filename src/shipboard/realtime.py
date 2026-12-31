@@ -59,6 +59,10 @@ class Output:
         self.last_preview = self.ime_attempt = None
         self.replacements = 0
         self.previews = self.submitted = 0
+        self.revision_ok = {kind: 0 for kind in ("initial", "append", "replace", "final")}
+        self.revision_failed = {kind: 0 for kind in ("initial", "append", "replace", "final")}
+        self.ime_trail = []
+        self.context_cause = None
         # Submit-enabled PTT needs the same verified AT-SPI field from the
         # first draft through Activate. Wayland only supports committing text.
         if self.target and allow_ime and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
@@ -96,6 +100,22 @@ class Output:
     def _mark(self, stage):
         if self.timing:
             self.timing.mark(stage, self.seq)
+
+    def _ime_trail(self, code):
+        if self.ime is not None:
+            self.ime._trail(code)
+
+    def _record_revision(self, kind, result):
+        if result == "ok":
+            self.revision_ok[kind] += 1
+        elif result != "cancel":
+            self.revision_failed[kind] += 1
+        self._ime_trail(f"rev_{kind}_{result}")
+
+    @staticmethod
+    def _revision_counts(counts):
+        return "I{}A{}R{}F{}".format(
+            counts["initial"], counts["append"], counts["replace"], counts["final"])
 
     def submit(self, draft, seq=0):
         # A slow editor must never block the native decoder or its PCM queue.
@@ -146,12 +166,15 @@ class Output:
             self.worker.join()
         if self.ime:
             self.context_change = self.ime.context_change
-            # Preserve reason for post-close diagnostics.
+            self.context_cause = self.ime.last_cause
+            # Preserve reason and bounded event trail for post-close diagnostics.
             if self.ime.reason:
                 self.ime_reason = self.ime.reason
                 if not self.failure_reason:
                     self.failure_reason = f"ime:{self.ime.reason}"
             self.ime.close()
+            trail = getattr(self.ime, "trail", [])
+            self.ime_trail = list(trail) if isinstance(trail, list) else []
             self.ime = None
         if self.editor:
             self.editor.close()
@@ -169,10 +192,27 @@ class Output:
             parts.append(f"ime_reason={reason}")
         if self.context_change:
             parts.append(f"change={self.context_change}")
+        cause = self.context_cause
+        if cause is None and self.ime is not None:
+            live_cause = getattr(self.ime, "last_cause", None)
+            cause = live_cause if isinstance(live_cause, str) else None
+        if cause and (self.context_change or self.blocked):
+            parts.append(f"ctx_cause={cause}")
         if self.last_preview:
             parts.extend((f"last_preview={self.last_preview}", f"replacements={self.replacements}"))
+        if self.backend == "ime":
+            parts.append(f"rev_ok={self._revision_counts(self.revision_ok)}")
+            if any(self.revision_failed.values()):
+                parts.append(f"rev_fail={self._revision_counts(self.revision_failed)}")
         if self.blocked and self.ime_attempt:
             parts.append(f"attempt={self.ime_attempt}")
+        trail = self.ime_trail
+        if not trail and self.ime is not None:
+            live_trail = getattr(self.ime, "trail", [])
+            if isinstance(live_trail, list):
+                trail = live_trail
+        if trail:
+            parts.append("trail=" + ",".join(str(code) for code in trail[-24:]))
         if self.failure_reason:
             parts.append(f"failure={self.failure_reason}")
         if self.blocked:
@@ -189,39 +229,49 @@ class Output:
                 self._fail("no_backend")
                 self._mark("unverified")
                 return False
+            revision_kind = None
+            if self.ime:
+                if final:
+                    revision_kind = "final"
+                elif not self.previews:
+                    revision_kind = "initial"
+                else:
+                    revision_kind = "append" if text.startswith(self.written) else "replace"
+                self.ime_attempt = revision_kind
             current = focus()
             if current != self.target:
                 if self.ime:
                     self.ime._note("focus_mismatch")
                     self.ime.changed = True
+                    self._record_revision(revision_kind, "focus")
                 self._fail("focus_mismatch")
                 self._mark("unverified")
                 return False
             if self.cancel.is_set() or (self.closed and not final):
+                if self.ime:
+                    self._record_revision(revision_kind, "cancel")
                 return False
             if self.ime:
                 self._mark("commit" if final else "preedit")
-                if final:
-                    self.ime_attempt = "final"
-                elif not self.previews:
-                    self.ime_attempt = "initial"
-                else:
-                    self.ime_attempt = "append" if text.startswith(self.written) else "replace"
+                self._ime_trail(f"req_{revision_kind}")
                 try:
                     updated = self.ime.update(text, final, cancelled=lambda: (
                         self.cancel.is_set() or (self.closed and not final)))
                 except OSError as exc:
                     detail = self.ime.reason or type(exc).__name__
                     self._fail(f"ime:{detail}")
+                    self._record_revision(revision_kind, "fail")
                     self._mark("output_error")
                     return False
                 if not updated:
+                    self._record_revision(revision_kind, "cancel")
                     return False
                 self.written = text
                 if not final:
-                    self.last_preview = self.ime_attempt
-                    self.replacements += self.last_preview == "replace"
+                    self.last_preview = revision_kind
+                    self.replacements += revision_kind == "replace"
                     self.previews += 1
+                self._record_revision(revision_kind, "ok")
                 self.ime_attempt = None
                 self._mark("rendered")
                 return not enter  # No field-scoped Activate in input-method-v2.
@@ -240,6 +290,8 @@ class Output:
                 self.editor.enter(text)
             return True
         except Exception as exc:
+            if self.ime and self.ime_attempt:
+                self._record_revision(self.ime_attempt, "fail")
             self._fail(f"{'ime' if self.ime else 'editor'}:{type(exc).__name__}")
             self._mark("output_error")
             return False
