@@ -213,7 +213,7 @@ def _write_combo(ui, ecodes, mods, key, enter):
     # apps like the Hermes TUI render as literal text instead of acting on.
     ui.write(ecodes.EV_KEY, key, 0)
     ui.syn()
-    for code in mods:
+    for code in reversed(mods):
         ui.write(ecodes.EV_KEY, code, 0)
         ui.syn()
     if enter:

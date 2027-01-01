@@ -583,7 +583,7 @@ def test_rightalt_paste_through_uinput(daemon, monkeypatch, enter, cancel):
     daemon._expire_pending_taps(2.)
     daemon._manual.submit(lambda: None).result(3)
     keys = [(e.KEY_LEFTCTRL, 1), (e.KEY_LEFTSHIFT, 1), (e.KEY_V, 1),
-            (e.KEY_V, 0), (e.KEY_LEFTCTRL, 0), (e.KEY_LEFTSHIFT, 0)]
+            (e.KEY_V, 0), (e.KEY_LEFTSHIFT, 0), (e.KEY_LEFTCTRL, 0)]
     if enter:
         keys.extend([(e.KEY_ENTER, 1), (e.KEY_ENTER, 0)])
     expected = [event for key, value in keys
