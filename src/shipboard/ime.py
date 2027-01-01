@@ -135,8 +135,12 @@ class Preedit:
                 # The compositor can send the cause AFTER surrounding_text.
                 # Keep only a classification until done, never the field bytes.
                 change = self._classify_change(text, cursor)
-                if (change == "draft_at_anchor" and self.visible and self.active
+                if (change in ("draft_at_anchor", "break_added", "break_removed")
+                        and self.visible and self.active
                         and self.draft_context == self.context):
+                    # IM-caused structural echo at the original anchor (draft
+                    # reflected as preedit, or a compositor/editor line-break
+                    # side effect) keeps the original baseline.
                     self.pending_change = change
                 elif self.final_signature and self._matches(text, cursor, self.final_signature):
                     self.final_signature = None
@@ -156,10 +160,12 @@ class Preedit:
         elif op == 5:
             self.serial += 1
             if self.pending_change:
-                if (self.pending_change == "draft_at_anchor" and self.pending_cause == "im"
+                if (self.pending_change in ("draft_at_anchor", "break_added", "break_removed")
+                        and self.pending_cause == "im"
                         and not (self.changed or self.lost or self.sensitive)):
                     # Keep the original baseline. The next revision must
-                    # independently match both sides and its own exact draft.
+                    # independently match both sides and its own exact draft
+                    # (or the same structural break side effect at anchor).
                     self._trail("ctx_im_echo")
                 else:
                     self._block("surrounding_text_changed", self.pending_change)

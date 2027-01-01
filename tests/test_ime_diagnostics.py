@@ -296,7 +296,7 @@ def test_anchor_echo():
         client.event(2, bytearray(ime.string(text) + ime.words(pos, pos)))
 
     for case in ("echo", "late", "external", "missing", "unknown", "wrong_left", "wrong_right",
-                 "stale", "partial", "duplicate", "break", "selection", "sensitive", "lost"):
+                 "stale", "partial", "duplicate", "break", "break_external", "selection", "sensitive", "lost"):
         client = context()
         if case != "late":
             report(client, left + right)
@@ -310,7 +310,8 @@ def test_anchor_echo():
             client.event(5, b"")
         text = left + draft.encode() + right
         report(client, {"wrong_left": b"xx" + text[pos:], "wrong_right": text[:-1] + b"!",
-                        "break": left + b"\n" + right, "stale": left + b"old" + right}.get(case, text))
+                        "break": left + b"\n" + right, "break_external": left + b"\n" + right,
+                        "stale": left + b"old" + right}.get(case, text))
         if case == "duplicate":
             report(client, text)
         if case == "selection":
@@ -320,11 +321,11 @@ def test_anchor_echo():
         if case == "lost":
             client.event(1, b"")
         if case != "missing":
-            client.event(3, ime.words({"external": 1, "unknown": 2}.get(case, 0)))
+            client.event(3, ime.words({"external": 1, "unknown": 2, "break_external": 1}.get(case, 0)))
         if case != "partial":
             client.event(5, b"")
         client.send.reset_mock()
-        if case == "echo":
+        if case in ("echo", "break"):
             assert client.context == baseline and not client.changed
             assert "ctx_im_echo" in client.trail
             assert client.update(draft + " more")
@@ -339,9 +340,9 @@ def test_anchor_echo():
                 raise AssertionError(case)
             client.close()
             client.send.assert_not_called()
-            if case == "external":
+            if case in ("external", "break_external"):
                 assert client.last_cause == "other"
-            if case == "break":
+            if case == "break_external":
                 assert client.context_change == "break_added"
         assert draft not in str(client.trail)
 
