@@ -47,7 +47,7 @@ def clean(text):
 
 
 class Output:
-    def __init__(self, *, deferred=False, allow_ime=True):
+    def __init__(self, *, deferred=False, allow_ime=True, ime_enter=False):
         self.deferred = deferred
         self.target = None if DRY_RUN else focus()
         self.editor = None
@@ -59,8 +59,7 @@ class Output:
         self.last_preview = self.ime_attempt = None
         self.replacements = 0
         self.previews = self.submitted = 0
-        # Submit-enabled PTT needs the same verified AT-SPI field from the
-        # first draft through Activate. Wayland only supports committing text.
+        self.submitter = None
         if self.target and allow_ime and not deferred and os.getenv("SHIPBOARD_REALTIME_IME") == "1":
             try:
                 self.ime = ime.connect()
@@ -75,6 +74,16 @@ class Output:
                 pass
         if self.ime:
             self.backend = "ime"
+            if ime_enter and self.target[1]:
+                # Pin the original accessible before any preedit. Never acquire
+                # a new field after commit, even if the window is unchanged.
+                try:
+                    self.submitter = Editor(self.target[1])
+                    self.submitter.verify("")
+                except (OSError, RuntimeError):
+                    if self.submitter:
+                        self.submitter.close()
+                        self.submitter = None
         elif self.editor:
             self.backend = "editor"
         elif self.target is None:
@@ -153,6 +162,9 @@ class Output:
                     self.failure_reason = f"ime:{self.ime.reason}"
             self.ime.close()
             self.ime = None
+        if self.submitter:
+            self.submitter.close()
+            self.submitter = None
         if self.editor:
             self.editor.close()
             self.editor = None
@@ -207,9 +219,19 @@ class Output:
                     self.ime_attempt = "initial"
                 else:
                     self.ime_attempt = "append" if text.startswith(self.written) else "replace"
+                if final and enter and self.submitter:
+                    # An accessible may already expose the preedit as text.
+                    # Require a transition from the original range, otherwise
+                    # keep IME delivery but leave submission to the user.
+                    try:
+                        self.submitter.verify("")
+                    except (OSError, RuntimeError):
+                        self.submitter.close()
+                        self.submitter = None
                 try:
-                    updated = self.ime.update(text, final, cancelled=lambda: (
-                        self.cancel.is_set() or (self.closed and not final)))
+                    updated = self.ime.update(
+                        text, final, verify_final=bool(final and enter and self.submitter),
+                        cancelled=lambda: self.cancel.is_set() or (self.closed and not final))
                 except OSError as exc:
                     detail = self.ime.reason or type(exc).__name__
                     self._fail(f"ime:{detail}")
@@ -224,20 +246,32 @@ class Output:
                     self.previews += 1
                 self.ime_attempt = None
                 self._mark("rendered")
-                return not enter  # No field-scoped Activate in input-method-v2.
-            self._mark("replace_range")
-            self.editor.replace(self.written, text)
-            self.written = text
-            self._mark("rendered")
+                if not enter:
+                    return True
+                if not final or not text or not self.submitter or self.cancel.is_set():
+                    return False
+                # A Wayland round trip acknowledges requests, not application
+                # edits. Require the exact insertion and caret on the pinned
+                # field. Drain any context loss during the accessibility read.
+                self.submitter.verify(text)
+                self.ime.sync()
+                if self.ime.lost or self.ime.sensitive or self.ime.changed:
+                    self._fail("ime_context_before_enter")
+                    return False
+                editor = self.submitter
+            else:
+                editor = self.editor
+                self._mark("replace_range")
+                editor.replace(self.written, text)
+                self.written = text
+                self._mark("rendered")
             if enter:
                 if focus() != self.target or self.cancel.is_set():
                     if not self.cancel.is_set():
-                        if self.ime:
-                            self.ime._note("focus_mismatch_before_enter")
-                            self.ime.changed = True
                         self._fail("focus_mismatch_before_enter")
                     return False
-                self.editor.enter(text)
+                # Range checks the same field again immediately before Activate.
+                editor.enter(text)
             return True
         except Exception as exc:
             self._fail(f"{'ime' if self.ime else 'editor'}:{type(exc).__name__}")
@@ -250,9 +284,10 @@ class Output:
             self.render(text)
 
     def finish(self, text, enter):
-        if self.finished:
-            return False
-        self.finished = True
+        with self.condition:
+            if self.finished:
+                return False
+            self.finished = True
         self._mark("drain")
         self.seal()
         if self.worker:

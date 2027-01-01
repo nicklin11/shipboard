@@ -392,7 +392,7 @@ class _Daemon:
                 self._notice("Recording busy — try again after delivery")
                 return False
             output = Output(deferred=bool(self._jobs),
-                            allow_ime=not (mode == "hold" and BOTH_SEND_ENTER)) if realtime else None
+                            ime_enter=BOTH_SEND_ENTER) if realtime else None
             if output:
                 output.timing = timing
                 output.cancel = self._stop_event

@@ -31,6 +31,7 @@ class Preedit:
         self.sensitive = False
         self.context = None
         self.draft_signature = None
+        self.final_signature = None
         self.context_change = None
         self.changed = False
         self.reason = None
@@ -103,6 +104,17 @@ class Preedit:
                 self._note("surrounding_text_selection")
                 self.changed = True
             elif self.context is not None and context != self.context:
+                # During submit verification a client may echo our own
+                # final insertion. Consume this exception at most once.
+                if self.final_signature and not self.changed:
+                    length, signature = self.final_signature
+                    self.final_signature = None
+                    before, pos = self.context
+                    text = data[4:3 + size]
+                    if (cursor == pos + length and hash(text[pos:cursor]) == signature
+                            and hash(text[:pos] + text[cursor:] + b"\0") == before):
+                        self.context = context
+                        return
                 if not self.changed:
                     self.context_change = self._classify_change(bytes(data[4:3 + size]), cursor)
                 self._note("surrounding_text_changed")
@@ -151,7 +163,7 @@ class Preedit:
             self.sync()
         return self.active and self.serial and not self.lost
 
-    def update(self, text, final=False, *, cancelled=None):
+    def update(self, text, final=False, *, cancelled=None, verify_final=False):
         self.sync()
         if self.lost or self.sensitive or (self.changed and (text or final)):
             reason = self.reason or ("sensitive" if self.sensitive else "context_changed")
@@ -170,6 +182,8 @@ class Preedit:
         self.draft_signature = (len(draft), hash(draft)) if draft else None
         self.visible = bool(draft)
         self.send(6, 3, words(self.serial))
+        if final and verify_final and self.context is not None:
+            self.final_signature = len(data), hash(data)
         self.sync()
         if self.lost or self.sensitive:
             reason = self.reason or ("sensitive" if self.sensitive else "context_lost")

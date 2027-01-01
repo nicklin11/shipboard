@@ -500,14 +500,14 @@ def test_rightalt_stops_on_down_with_real_owner_cleanup(daemon, monkeypatch):
     assert not d._key_down and not d._pending_hold and not d._pending_tap
 
 
-@pytest.mark.parametrize("case", ["changed", "same", "disabled", "empty",
+@pytest.mark.parametrize("case", ["changed", "same", "disabled", "empty", "fallback",
                                   "focus", "cancelled", "delivery_error", "stt_error"])
 def test_realtime_ptt_release(daemon, monkeypatch, case):
     d = daemon
     setup_realtime(d, monkeypatch)
     monkeypatch.setenv("SHIPBOARD_REALTIME_IME", "1")
-    client = Mock()
-    connect = Mock(return_value=client)
+    client = Mock(changed=False, lost=False, sensitive=False, reason=None)
+    connect = Mock(return_value=client if case != "fallback" else None)
     monkeypatch.setattr(realtime.ime, "connect", connect)
     monkeypatch.setattr(sb, "BOTH_SEND_ENTER", case != "disabled")
     monkeypatch.setattr(d, "_binding_for", lambda code: {
@@ -531,7 +531,7 @@ def test_realtime_ptt_release(daemon, monkeypatch, case):
     if case == "cancelled":
         session.recognition.finish.side_effect = lambda: (d._stop_event.set(), final)[1]
     if case == "delivery_error":
-        editor.replace.side_effect = RuntimeError("Cannot verify editable range")
+        client.update.side_effect = OSError("Commit failed")
     if case == "stt_error":
         session.recognition.finish.side_effect = RuntimeError("TinyASR failed")
 
@@ -539,14 +539,16 @@ def test_realtime_ptt_release(daemon, monkeypatch, case):
     d._on_key_release(100, 1.4)
     complete(d)
     sb.send_keys.assert_not_called()
-    if case == "disabled":
-        connect.assert_called_once_with()
-        assert client.update.call_args.args == ("final", True)
-    else:
-        connect.assert_not_called()
-    if case in ("changed", "same"):
+    connect.assert_called_once_with()
+    if case == "fallback":
         assert events.mock_calls == [
             call.recognize(), call.replace("draft", final), call.enter(final)]
     else:
-        editor.enter.assert_not_called()
+        editor.replace.assert_not_called()
+        if case in ("changed", "same", "disabled"):
+            assert client.update.call_args.args == (final, True)
+        if case in ("changed", "same"):
+            editor.enter.assert_called_once_with(final)
+        else:
+            editor.enter.assert_not_called()
     session.recognition.finish.assert_called_once_with()

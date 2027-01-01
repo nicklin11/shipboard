@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from shipboard import ime, realtime
+from shipboard.editable import Range
 
 
 def context():
@@ -122,3 +123,83 @@ for change in ("selection", "caret", "typing"):
         raise AssertionError(change)
     client.send.assert_not_called()
     client.close()
+
+# Exercise the real protocol ordering and Range checks together, including
+# clients that acknowledge requests before showing the committed text.
+
+with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
+      patch.object(realtime, "focus", return_value=(7, 42)) as focus,
+      patch.object(ime, "connect") as connect,
+      patch.object(realtime, "Editor") as factory,
+      patch.object(realtime, "copy_to_clipboard")):
+    for case in ("sent", "echo", "no_edit", "wrong_caret", "field", "window",
+                 "cancel", "failed_sync", "lost", "sensitive", "context",
+                 "unverified", "activate_error", "reflected", "late_cancel", "late_field"):
+        events = []
+        client = connect.return_value = context()
+        client.event(2, ime.string(b"LR") + ime.words(1, 1))
+        field = Mock()
+        field.snapshot.return_value = ("LR", 1)
+        owned = Range(field)
+        editor = factory.return_value = Mock()
+
+        def verify(text):
+            events.append("verify" if text else "pin")
+            if case == "unverified":
+                raise RuntimeError("No accessible")
+            owned.check(text)
+
+        def activate():
+            events.append("activate")
+            if case == "activate_error":
+                raise RuntimeError("Unknown outcome")
+
+        editor.verify.side_effect = verify
+        editor.enter.side_effect = lambda text: owned.replace(text, None)
+        field.enter.side_effect = activate
+        focus.return_value = (7, 42)
+        out = realtime.Output(ime_enter=True)
+        out.preview("draft")
+        editor.enter.assert_not_called()
+        if case == "reflected":
+            field.snapshot.return_value = ("LяR", 2)
+        client.send.side_effect = lambda obj, op, args: events.append(
+            {1: "clear", 0: "string", 3: "commit"}[op])
+
+        def sync():
+            events.append("sync")
+            if events[-2] == "verify":
+                if case == "late_cancel":
+                    out.cancel.set()
+                if case == "late_field":
+                    field.snapshot.side_effect = RuntimeError("Lost focus")
+            if events[-2] != "commit":
+                return
+            if case == "failed_sync":
+                raise OSError("Disconnected")
+            if case != "no_edit":
+                field.snapshot.return_value = ("LяR", 1 if case == "wrong_caret" else 2)
+            if case == "field":
+                field.snapshot.side_effect = RuntimeError("Lost focus")
+            if case == "window":
+                focus.return_value = (8, 42)
+            if case == "cancel":
+                out.cancel.set()
+            if case == "lost":
+                client.event(1, b"")
+            if case == "sensitive":
+                client.event(4, ime.words(0, 8))
+            if case in ("echo", "context"):
+                text = "LяR" if case == "echo" else "LяX"
+                client.event(2, ime.string(text.encode()) + ime.words(3, 3))
+
+        client.sync.side_effect = sync
+        assert out.finish("я", True) == (case in ("sent", "echo")), case
+        assert not out.finish("я", True)
+        assert events.count("commit") == events.count("string") == 1
+        assert events.count("activate") == int(case in ("sent", "echo", "activate_error")), case
+        if case in ("sent", "echo"):
+            assert events == ["pin", "pin", "sync", "clear", "string", "commit", "sync",
+                              "verify", "sync", "activate"]
+        editor.replace.assert_not_called()
+        editor.close.assert_called_once()

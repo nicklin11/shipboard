@@ -227,18 +227,20 @@ Restart without the variable to revert. **Use only without another input
 method**. A competing connection disrupted the active IME in nested Niri
 26.04. Start with a scratch document and Enter disabled.
 
-For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI unless
-a hold binding has `both_send_enter` enabled. Those recordings use AT-SPI
-from the start so the same verified field can receive Activate after final
-delivery. If the field cannot be verified, the final stays on the clipboard.
+For `realtime_send`, Shipboard tries input-method-v2 before AT-SPI,
+including hold bindings with `both_send_enter` enabled.
 The application must enable text-input-v3. In a fresh VSCodium process,
 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`
 worked in an isolated session. **Editors can autosave interim drafts**.
 GTK 3 and Qt 6 entries received revisions. Kitty and Alacritty received
 protocol events. Brave Origin did not activate in the test session.
 
-The IME sends one final commit and never presses Enter. Existing AT-SPI
-Enter settings still apply on fallback. Once bound to a field, Shipboard
+The IME sends one final commit. For automatic submission, Shipboard must
+also identify the original AT-SPI field before preview. After Wayland sync,
+it checks that field for the exact insertion and caret, checks focus again
+and requests Activate once. If confirmation is unavailable or late, check
+the result and submit manually. Existing AT-SPI Enter settings still apply
+on fallback. Once bound to a field, Shipboard
 stops inline updates on reported focus loss, password/PIN or sensitive
 hints, or protocol failure. A reported selection or change to the caret or
 surrounding text also blocks insertion. Clients can omit these reports.
@@ -463,7 +465,7 @@ Rules: 1–3 bindings, one action set per key, no overlapping keys.
 |---|---|
 | `send_enter` | global default for every paste |
 | `scroll_send_enter` | override for wake paste and `--send` |
-| `both_send_enter` | override for `record_send` paths |
+| `both_send_enter` | override for `record_send` and `realtime_send` |
 
 ## Wake words
 

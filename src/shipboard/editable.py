@@ -21,6 +21,10 @@ class Editor:
     def replace(self, before, after):
         self._request(before, after)
 
+    def verify(self, text):
+        # Range.replace checks the snapshot and skips edits for equal strings.
+        self._request(text, text)
+
     def enter(self, text):
         self._request(text, None)
 
