@@ -191,7 +191,7 @@ with (patch.dict(os.environ, SHIPBOARD_REALTIME_IME="1"),
                 client.event(4, ime.words(0, 8))
             if case in ("echo", "context"):
                 text = "LяR" if case == "echo" else "LяX"
-                client.event(2, ime.string(text.encode()) + ime.words(3, 3))
+                client.event(2, bytearray(ime.string(text.encode()) + ime.words(3, 3)))
 
         client.sync.side_effect = sync
         assert out.finish("я", True) == (case in ("sent", "echo")), case

@@ -33,12 +33,15 @@ class Preedit:
         self.sensitive = False
         self.context = None
         self.draft_signature = None
+        self.draft_context = None
         self.final_signature = None
         self.context_change = None
         self.changed = False
         self.reason = None
         # text_change_cause is double-buffered until the next done event.
-        self.pending_cause = 0
+        self.pending_cause = None
+        self.pending_change = None
+        self.previous_draft = None
         self.last_cause = None
         self.trail = []
 
@@ -99,7 +102,7 @@ class Preedit:
                 self._trail("activate")
             self.lost |= self.active
             self.active = True
-            self.pending_cause = 0
+            self.pending_cause = None
             self.last_cause = None
         elif op == 1:  # deactivate
             self._note("deactivate")
@@ -110,49 +113,40 @@ class Preedit:
             self._trail("unavailable")
             self.lost = True
         elif op == 2:  # surrounding_text, cursor and anchor in UTF-8 bytes
+            if len(data) < 16:
+                self._block("surrounding_text_malformed", "malformed")
+                return
             size, = struct.unpack_from("=I", data)
             cursor, anchor = struct.unpack("=II", data[-8:])
-            cause = {0: "im", 1: "other"}.get(self.pending_cause, f"cause{self.pending_cause}")
-            if not size or 4 + ((size + 3) & ~3) + 8 != len(data) or cursor >= size:
-                self.last_cause = cause
-                self._note("surrounding_text_malformed")
-                self._trail("ctx_malformed")
-                self.changed = True
+            if (not size or 4 + ((size + 3) & ~3) + 8 != len(data)
+                    or cursor >= size or data[3 + size] != 0):
+                self._block("surrounding_text_malformed", "malformed")
                 return
-            # Ignore wire padding and keep no surrounding text.
-            context = (hash(bytes(data[4:4 + size])), cursor)
+            text = bytes(data[4:3 + size])
+            context = (hash(text + b"\0"), cursor)
             if cursor != anchor:
-                self.last_cause = cause
-                self._note("surrounding_text_selection")
-                self._trail(f"ctx_{cause}_selection")
-                self.changed = True
-            elif self.context is not None and context != self.context:
-                # During submit verification a client may echo our own
-                # final insertion. Consume this exception at most once.
-                if self.final_signature and not self.changed:
-                    length, signature = self.final_signature
-                    self.final_signature = None
-                    before, pos = self.context
-                    text = bytes(data[4:3 + size])
-                    if (cursor == pos + length and hash(text[pos:cursor]) == signature
-                            and hash(text[:pos] + text[cursor:] + b"\0") == before):
-                        self.context = context
-                        return
-                change = self._classify_change(bytes(data[4:3 + size]), cursor)
-                if not self.changed:
-                    self.context_change = change
-                self.last_cause = cause
-                self._trail(f"ctx_{cause}_{self._change_code(change)}")
-                self._note("surrounding_text_changed")
-                self.changed = True
+                self._block("surrounding_text_selection", "selection")
+            elif self.pending_change:
+                self._block("surrounding_text_changed", "multiple")
             elif self.context is None:
                 self._trail("ctx_initial")
-            self.context = context
-        elif op == 3:  # text_change_cause, applied with the following done
-            if len(data) == 4:
-                self.pending_cause, = struct.unpack_from("=I", data)
-                cause_code = {0: "im", 1: "other"}.get(self.pending_cause, "unknown")
-                self._trail(f"cause_{cause_code}")
+                self.context = context
+            elif context != self.context and not self.changed:
+                # The compositor can send the cause AFTER surrounding_text.
+                # Keep only a classification until done, never the field bytes.
+                change = self._classify_change(text, cursor)
+                if (change == "draft_at_anchor" and self.visible and self.active
+                        and self.draft_context == self.context):
+                    self.pending_change = change
+                elif self.final_signature and self._matches(text, cursor, self.final_signature):
+                    self.final_signature = None
+                    self.context = context
+                else:
+                    self._block("surrounding_text_changed", change)
+        elif op == 3:
+            cause = {words(0): "im", words(1): "other"}.get(bytes(data), "unknown")
+            self.pending_cause = cause if self.pending_cause is None else "unknown"
+            self._trail(f"cause_{self.pending_cause}")
         elif op == 4:
             hints, purpose = struct.unpack("=II", data)
             if hints & 0xc0 or purpose in (8, 9):
@@ -161,18 +155,41 @@ class Preedit:
                 self.sensitive = True
         elif op == 5:
             self.serial += 1
-            self.pending_cause = 0
+            if self.pending_change:
+                if (self.pending_change == "draft_at_anchor" and self.pending_cause == "im"
+                        and not (self.changed or self.lost or self.sensitive)):
+                    # Keep the original baseline. The next revision must
+                    # independently match both sides and its own exact draft.
+                    self._trail("ctx_im_echo")
+                else:
+                    self._block("surrounding_text_changed", self.pending_change)
+                    self.last_cause = self.pending_cause or "missing"
+                    self._trail(f"ctx_{self.last_cause}_{self._change_code(self.pending_change)}")
+                self.pending_change = None
+            self.pending_cause = None
+
+    def _block(self, reason, change):
+        if not self.changed:
+            self.context_change = change
+            self.pending_change = change
+            self._note(reason)
+            self.changed = True
+
+    def _matches(self, text, cursor, signature, *, anchored=False):
+        before, pos = self.context
+        length, fingerprint = signature
+        end = pos + length
+        return (cursor == (pos if anchored else end) and end <= len(text)
+                and hash(text[pos:end]) == fingerprint
+                and hash(text[:pos] + text[end:] + b"\0") == before)
 
     @staticmethod
     def _change_code(label):
         return {
-            "cursor": "cursor",
             "draft_inserted": "insert",
             "draft_suffix": "suffix",
-            "empty": "empty",
             "same_cursor": "samepos",
-            "other": "other",
-        }.get(label, "unknown")
+        }.get(label, label)
 
     def _classify_change(self, text, cursor):
         # Compare in memory only. Log neither bytes, offsets nor fingerprints.
@@ -181,11 +198,19 @@ class Preedit:
             return "cursor"
         if self.draft_signature:
             length, signature = self.draft_signature
-            if (cursor == pos + length and hash(text[pos:cursor]) == signature
-                    and hash(text[:pos] + text[cursor:] + b"\0") == before):
+            if self._matches(text, cursor, self.draft_signature):
                 return "draft_inserted"
+            if self._matches(text, cursor, self.draft_signature, anchored=True):
+                return "draft_at_anchor"
+            if self.previous_draft and self._matches(text, cursor, self.previous_draft, anchored=True):
+                return "previous_at_anchor"
             if cursor >= length and hash(text[cursor-length:cursor]) == signature:
                 return "draft_suffix"
+        if cursor == pos:
+            if hash(text[:pos] + b"\n" + text[pos:] + b"\0") == before:
+                return "break_removed"
+            if text[pos:pos+1] == b"\n" and hash(text[:pos] + text[pos+1:] + b"\0") == before:
+                return "break_added"
         if not text:
             return "empty"
         return "same_cursor" if cursor == pos else "other"
@@ -211,7 +236,9 @@ class Preedit:
 
     def update(self, text, final=False, *, cancelled=None, verify_final=False):
         self.sync()
-        if self.lost or self.sensitive or (self.changed and (text or final)):
+        if self.pending_change:
+            self._block("surrounding_text_changed", self.pending_change)
+        if self.lost or self.sensitive or self.changed:
             reason = self.reason or ("sensitive" if self.sensitive else "context_changed")
             raise OSError(f"Input context blocked: {reason}")
         data = text.encode()
@@ -225,6 +252,8 @@ class Preedit:
         self.send(6, 1, string(draft) + words(len(draft), len(draft)))
         if final:
             self.send(6, 0, string(data))
+        self.draft_context = self.context
+        self.previous_draft = self.draft_signature
         self.draft_signature = (len(draft), hash(draft)) if draft else None
         self.visible = bool(draft)
         self.send(6, 3, words(self.serial))
