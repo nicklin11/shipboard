@@ -227,6 +227,7 @@ def test_revision_trail_records_successful_and_blocked_append():
         assert out.render("abc")
         client.event(3, ime.words(0))
         client.event(2, bytearray(ime.string(b"abc") + ime.words(3, 3)))
+        client.event(5, b"")
         assert not out.render("abcd")
         diag = out.diagnostics()
         for token in (
@@ -259,6 +260,7 @@ def test_revision_trail_records_external_replacement_block():
         assert out.render("xyz")
         client.event(3, ime.words(1))
         client.event(2, bytearray(ime.string(b"external") + ime.words(0, 0)))
+        client.event(5, b"")
         assert not out.render("new")
         diag = out.diagnostics()
         for token in (
@@ -280,12 +282,68 @@ def test_text_change_cause_resets_after_done():
     client.event(2, bytearray(ime.string(b"") + ime.words(0, 0)))
     client.event(3, ime.words(1))
     client.event(2, bytearray(ime.string(b"external") + ime.words(0, 0)))
-    assert client.last_cause == "other"
     client.event(5, b"")
-    client.event(2, bytearray(ime.string(b"external2") + ime.words(0, 0)))
-    assert client.last_cause == "im"
-    trail = ",".join(client.trail)
-    assert "ctx_other_samepos" in trail and "ctx_im_samepos" in trail
+    assert client.last_cause == "other"
+    assert client.pending_cause is None
+    assert "ctx_other_samepos" in client.trail
+
+
+def test_anchor_echo():
+    left, right = "я".encode(), b"R"
+    pos = len(left)
+
+    def report(client, text):
+        client.event(2, bytearray(ime.string(text) + ime.words(pos, pos)))
+
+    for case in ("echo", "late", "external", "missing", "unknown", "wrong_left", "wrong_right",
+                 "stale", "partial", "duplicate", "break", "selection", "sensitive", "lost"):
+        client = context()
+        if case != "late":
+            report(client, left + right)
+        client.event(5, b"")
+        baseline = client.context
+        client.update("old")
+        draft = "новый🙂"
+        client.update(draft)
+        if case == "late":
+            report(client, left + right)
+            client.event(5, b"")
+        text = left + draft.encode() + right
+        report(client, {"wrong_left": b"xx" + text[pos:], "wrong_right": text[:-1] + b"!",
+                        "break": left + b"\n" + right, "stale": left + b"old" + right}.get(case, text))
+        if case == "duplicate":
+            report(client, text)
+        if case == "selection":
+            client.event(2, ime.string(text) + ime.words(pos, 0))
+        if case == "sensitive":
+            client.event(4, ime.words(64, 0))
+        if case == "lost":
+            client.event(1, b"")
+        if case != "missing":
+            client.event(3, ime.words({"external": 1, "unknown": 2}.get(case, 0)))
+        if case != "partial":
+            client.event(5, b"")
+        client.send.reset_mock()
+        if case == "echo":
+            assert client.context == baseline and not client.changed
+            assert "ctx_im_echo" in client.trail
+            assert client.update(draft + " more")
+            assert client.update("replacement")
+            assert client.update("done", final=True)
+        else:
+            try:
+                client.update("next")
+            except OSError:
+                pass
+            else:
+                raise AssertionError(case)
+            client.close()
+            client.send.assert_not_called()
+            if case == "external":
+                assert client.last_cause == "other"
+            if case == "break":
+                assert client.context_change == "break_added"
+        assert draft not in str(client.trail)
 
 
 if __name__ == "__main__":
@@ -295,4 +353,5 @@ if __name__ == "__main__":
     test_revision_trail_records_successful_and_blocked_append()
     test_revision_trail_records_external_replacement_block()
     test_text_change_cause_resets_after_done()
+    test_anchor_echo()
     print("ok")
