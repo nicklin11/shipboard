@@ -500,16 +500,18 @@ def test_rightalt_stops_on_down_with_real_owner_cleanup(daemon, monkeypatch):
     assert not d._key_down and not d._pending_hold and not d._pending_tap
 
 
-@pytest.mark.parametrize("case", ["changed", "same", "disabled", "empty", "fallback",
+@pytest.mark.parametrize("enter", [False, True])
+@pytest.mark.parametrize("case", ["changed", "same", "empty", "fallback",
                                   "focus", "cancelled", "delivery_error", "stt_error"])
-def test_realtime_ptt_release(daemon, monkeypatch, case):
+def test_realtime_ptt_release(daemon, monkeypatch, case, enter):
     d = daemon
     setup_realtime(d, monkeypatch)
     monkeypatch.setenv("SHIPBOARD_REALTIME_IME", "1")
     client = Mock(changed=False, lost=False, sensitive=False, reason=None)
     connect = Mock(return_value=client if case != "fallback" else None)
     monkeypatch.setattr(realtime.ime, "connect", connect)
-    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", case != "disabled")
+    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", enter)
+    monkeypatch.setattr(sb, "SEND_ENTER", not enter)
     monkeypatch.setattr(d, "_binding_for", lambda code: {
         "key": "rightalt", "hold": "realtime_send", "hold_threshold": .1})
     monkeypatch.setattr(sb, "_still_pressed", lambda devices, code: True)
@@ -542,13 +544,70 @@ def test_realtime_ptt_release(daemon, monkeypatch, case):
     connect.assert_called_once_with()
     if case == "fallback":
         assert events.mock_calls == [
-            call.recognize(), call.replace("draft", final), call.enter(final)]
+            call.recognize(), call.replace("draft", final)] + ([call.enter(final)] if enter else [])
     else:
         editor.replace.assert_not_called()
-        if case in ("changed", "same", "disabled"):
-            assert client.update.call_args.args == (final, True)
         if case in ("changed", "same"):
+            assert client.update.call_args.args == (final, True)
+        if enter and case in ("changed", "same"):
             editor.enter.assert_called_once_with(final)
         else:
             editor.enter.assert_not_called()
     session.recognition.finish.assert_called_once_with()
+
+
+@pytest.mark.parametrize("enter,cancel", [(True, False), (False, False), (True, True)])
+def test_rightalt_paste_through_uinput(daemon, monkeypatch, enter, cancel):
+    """Single tap uses the global setting even when hold uses its opposite."""
+    from evdev import ecodes as e
+    from shipboard import actions, platform_adapters as platform
+
+    ui = Mock()
+    monkeypatch.setattr(platform, "_keyboard_device", lambda: ui)
+    monkeypatch.setattr(platform, "get_inject_backend", lambda: platform._inject_uinput)
+    monkeypatch.setattr(actions, "DRY_RUN", False)
+    monkeypatch.setattr(sb, "send_keys", lambda **kw: actions.send_keys("ctrl+shift+v", **kw))
+    monkeypatch.setattr(sb, "SEND_ENTER", enter)
+    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", not enter)
+    monkeypatch.setattr(daemon, "_binding_for", lambda code: {
+        "key": "rightalt", "tap": "paste", "hold": "realtime_send",
+        "double_tap": "record", "double_tap_window": .35, "hold_threshold": .45})
+    daemon._key_down[100] = 1.
+    daemon._on_key_press(100, 1.)
+    daemon._on_key_release(100, 1.05)
+    daemon._expire_pending_taps(1.3)
+    assert daemon._pending_tap
+    if cancel:
+        daemon._stop_event.set()
+    daemon._expire_pending_taps(1.5)
+    daemon._expire_pending_taps(2.)
+    daemon._manual.submit(lambda: None).result(3)
+    keys = [(e.KEY_LEFTCTRL, 1), (e.KEY_LEFTSHIFT, 1), (e.KEY_V, 1),
+            (e.KEY_V, 0), (e.KEY_LEFTCTRL, 0), (e.KEY_LEFTSHIFT, 0)]
+    if enter:
+        keys.extend([(e.KEY_ENTER, 1), (e.KEY_ENTER, 0)])
+    expected = [event for key, value in keys
+                for event in (call.write(e.EV_KEY, key, value), call.syn())]
+    assert ui.mock_calls == ([] if cancel else expected)
+    sb.start_recording.assert_not_called()
+
+
+@pytest.mark.parametrize("action,enter", [
+    ("record", True), ("record_send", False), ("record_send", True)])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_record_action_enter_policy(daemon, monkeypatch, action, enter, cancel):
+    monkeypatch.setattr(sb, "SEND_ENTER", not enter)
+    monkeypatch.setattr(sb, "BOTH_SEND_ENTER", enter)
+    daemon._do_action(action, "rightalt", "hold")
+    if cancel:
+        stt.transcribe.side_effect = lambda *a, **kw: (daemon._stop_event.set(), "A")[1]
+    daemon._finish_record()
+    complete(daemon)
+    if cancel:
+        stt.copy_to_clipboard.assert_not_called()
+    else:
+        stt.copy_to_clipboard.assert_called_once()
+    if action == "record_send" and not cancel:
+        sb.send_keys.assert_called_once_with(enter=enter)
+    else:
+        sb.send_keys.assert_not_called()
